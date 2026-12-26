@@ -6,14 +6,15 @@
 //   pnpm mirror:restore -- --scrub              # anonymise personal data, leave résumés out
 //   pnpm mirror:restore -- --skip-files         # database only
 //
-// Then switch the app to it with `pnpm mirror:use` (and back with `pnpm mirror:use dev`).
+// Then switch the app to it with `pnpm mirror:use` (and back with `pnpm mirror:use -- --dev`),
+// or do backup + restore + switch + migrate in one go with `pnpm mirror:refresh`.
 //
 // How: drop + recreate the mirror database, apply THIS branch's migrations, load the
 // snapshot's rows (columns the branch doesn't have are dropped, new ones get defaults),
 // copy files into local MinIO, and rewrite production Blob URLs to local ones.
 
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -31,6 +32,7 @@ import {
 	STRING_ARRAY_TYPES,
 	STRING_TYPES,
 	withDatabase,
+	writeMirrorInfo,
 } from './common';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -223,6 +225,14 @@ async function main() {
 			}
 			console.log(`\n• rewrote ${changed} production file URL(s) to ${localBase}`);
 		}
+
+		// 6. remember which backup this is, so `mirror:use` can say how old the mirror is -------
+		await writeMirrorInfo(sql, dbName, {
+			snapshot: basename(snapshot),
+			backupCreatedAt: m.createdAt,
+			restoredAt: new Date().toISOString(),
+			scrubbed: SCRUB,
+		});
 	} finally {
 		await sql.end();
 	}

@@ -7,12 +7,16 @@
 //   pnpm prod:backup -- --skip-files                   # database only
 //   pnpm prod:backup -- --skip-private                 # leave résumés / private photos out
 //
+// It reads over Neon's DIRECT endpoint: DATABASE_URL_UNPOOLED if the env file has it, else
+// DATABASE_URL with "-pooler" dropped from the host. Over the pooled endpoint (PgBouncer) the
+// table-by-table COPY stalled partway and never returned.
+//
 // Not copied: `sessions` (live login tokens) and the OAuth tokens in `accounts`
 // (blanked). Everything else is copied as-is, including members' personal data —
 // keep the backup folder private. See README.md.
 
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
@@ -34,6 +38,8 @@ const sourceEnvPath = a.str('source-env', DEFAULT_SOURCE_ENV)!;
 const dest = a.str('dest', DEFAULT_DEST)!;
 const SKIP_FILES = a.flag('skip-files');
 const SKIP_PRIVATE = a.flag('skip-private');
+/** A database read that receives nothing for this long is treated as stuck, and the backup stops. */
+const STALL_MS = 60_000;
 
 // Tables whose data is never copied, and columns blanked on the way out.
 const EXCLUDED_TABLES: Record<string, string> = { sessions: 'login sessions are not backed up' };
@@ -59,15 +65,27 @@ async function main() {
 	const env = readEnvFile(sourceEnvPath);
 	// Vercel's own name for a second store's token (what the store's "Connect" step creates).
 	if (!env.BLOB_RW_TOKEN_PUBLIC && env.PUBLIC_READ_WRITE_TOKEN) env.BLOB_RW_TOKEN_PUBLIC = env.PUBLIC_READ_WRITE_TOKEN;
-	if (!env.DATABASE_URL) throw new Error(`DATABASE_URL missing in ${sourceEnvPath}`);
-	const dbUrl = new URL(env.DATABASE_URL);
-	if (dbUrl.hostname.includes('-pooler.')) {
-		console.warn('! DATABASE_URL is the Neon *pooled* URL — use the unpooled one (DATABASE_URL_UNPOOLED) for a backup.');
-	}
-	const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+	const direct = directDatabaseUrl(env);
+	const dbUrl = new URL(direct.url);
+	const now = new Date().toISOString().replace(/[:T]/g, '-');
+	// Seconds only when this minute already has a snapshot (never reuse — a failure deletes the folder).
+	const stamp = existsSync(join(dest, 'snapshots', now.slice(0, 16))) ? now.slice(0, 19) : now.slice(0, 16);
 	const snapshot = join(dest, 'snapshots', stamp);
 	mkdirSync(join(snapshot, 'db'), { recursive: true });
-	console.log(`Backing up ${dbUrl.hostname}/${dbUrl.pathname.slice(1)} → ${snapshot}\n`);
+	console.log(`Backing up ${dbUrl.hostname}/${dbUrl.pathname.slice(1)} → ${snapshot}`);
+	console.log(`  (${direct.source})\n`);
+	try {
+		await backup(env, direct.url, snapshot);
+	} catch (err) {
+		// A half-written snapshot is useless (restore skips it) and still holds personal data.
+		rmSync(snapshot, { recursive: true, force: true });
+		console.error(`\n✗ Backup stopped; removed the incomplete ${snapshot}`);
+		throw err;
+	}
+}
+
+async function backup(env: Record<string, string>, databaseUrl: string, snapshot: string) {
+	const dbUrl = new URL(databaseUrl);
 
 	const manifest: Manifest = {
 		version: 1,
@@ -84,9 +102,9 @@ async function main() {
 	};
 
 	// 1. database -------------------------------------------------------------
-	const sql = postgres(env.DATABASE_URL, { max: 1, onnotice: () => {} });
+	const sql = postgres(databaseUrl, { max: 1, connect_timeout: 15, onnotice: () => {} });
 	try {
-		await sql.begin('isolation level repeatable read read only', async (txn) => {
+		await stallGuard('database read', (progress) => sql.begin('isolation level repeatable read read only', async (txn) => {
 			// postgres-js types a transaction as non-callable; at runtime it is the same tagged template.
 			const tx = txn as unknown as postgres.Sql;
 			const [{ has }] = await tx`select to_regclass('drizzle.__drizzle_migrations') is not null as has`;
@@ -98,6 +116,7 @@ async function main() {
 				select table_name from information_schema.tables
 				where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name`;
 			for (const { table_name: name } of tables as unknown as { table_name: string }[]) {
+				progress();
 				const cols = (await tx`
 					select column_name as name, udt_name as type from information_schema.columns
 					where table_schema = 'public' and table_name = ${name} order by ordinal_position`) as unknown as ColumnInfo[];
@@ -113,15 +132,17 @@ async function main() {
 				const readable = await tx.unsafe(`copy (select ${select} from ${ident(name)}) to stdout`).readable();
 				let rows = 0;
 				readable.on('data', (chunk: Buffer) => {
+					progress();
 					for (const b of chunk) if (b === 10) rows++;
 				});
 				await pipeline(readable, createWriteStream(join(snapshot, 'db', `${name}.copy`)));
 				manifest.tables.push({ name, columns: cols, rows, note: redact.size ? `blanked: ${[...redact].join(', ')}` : undefined });
 				console.log(`  ${name}: ${rows} rows`);
 			}
-		});
+		}));
 	} finally {
-		await sql.end();
+		// After a stall the connection is wedged — don't wait on it to close politely.
+		await sql.end({ timeout: 5 });
 	}
 
 	// 2. storage --------------------------------------------------------------
@@ -225,6 +246,41 @@ async function main() {
 	writeFileSync(join(snapshot, 'manifest.json'), JSON.stringify(manifest, null, 1));
 	const report = writeReport(snapshot, dest);
 	console.log(`\n✅ Backup complete: ${snapshot}\n   Inventory: ${report}`);
+}
+
+/**
+ * The URL to read from: Neon's direct endpoint, never the pooled one. Neon names them
+ * `<endpoint>-pooler.<region>.aws.neon.tech` and `<endpoint>.<region>.aws.neon.tech`.
+ */
+function directDatabaseUrl(env: Record<string, string>): { url: string; source: string } {
+	const key = env.DATABASE_URL_UNPOOLED ? 'DATABASE_URL_UNPOOLED' : 'DATABASE_URL';
+	const raw = env[key];
+	if (!raw) throw new Error(`DATABASE_URL_UNPOOLED / DATABASE_URL missing in ${sourceEnvPath}`);
+	const u = new URL(raw);
+	const [first, ...rest] = u.hostname.split('.');
+	if (!first.endsWith('-pooler')) return { url: raw, source: `${key}, direct connection` };
+	if (!u.hostname.endsWith('.neon.tech')) {
+		throw new Error(`${key} is a pooled host (${u.hostname}). Set DATABASE_URL_UNPOOLED in ${sourceEnvPath} to the direct connection string.`);
+	}
+	u.hostname = [first.slice(0, -'-pooler'.length), ...rest].join('.');
+	return { url: u.toString(), source: `${key} is Neon's pooled host — reading over the direct one instead` };
+}
+
+/** Run `work`, failing if it goes STALL_MS without calling `progress()`, instead of hanging forever. */
+async function stallGuard<T>(label: string, work: (progress: () => void) => Promise<T>): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	let stall!: (err: Error) => void;
+	const stalled = new Promise<never>((_, reject) => (stall = reject));
+	const progress = () => {
+		clearTimeout(timer);
+		timer = setTimeout(() => stall(new Error(`${label}: nothing received for ${STALL_MS / 1000}s — gave up instead of hanging`)), STALL_MS);
+	};
+	progress();
+	try {
+		return await Promise.race([work(progress), stalled]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 main().catch((err) => {

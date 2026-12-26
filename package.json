@@ -24,6 +24,7 @@
     "e2e": "pnpm --filter @watts/e2e test",
     "prod:backup": "pnpm --filter @watts/mirror backup",
     "mirror:restore": "pnpm --filter @watts/mirror restore",
+    "mirror:refresh": "pnpm --filter @watts/mirror refresh",
     "mirror:use": "pnpm --filter @watts/mirror use",
     "mirror:report": "pnpm --filter @watts/mirror report",
     "bootstrap": "node infra/scripts/bootstrap.mjs",
