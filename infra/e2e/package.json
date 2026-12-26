@@ -12,7 +12,8 @@
 		"lint": "eslint .",
 		"typecheck": "tsc --noEmit",
 		"matrix:doc": "tsx scripts/matrix.mts --write",
-		"matrix:check": "tsx scripts/matrix.mts --check"
+		"matrix:check": "tsx scripts/matrix.mts --check",
+		"walkthrough:merch": "tsx scripts/merch-walkthrough.mts"
 	},
 	"dependencies": {
 		"@aws-sdk/client-s3": "^3.1124.0",
