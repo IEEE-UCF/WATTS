@@ -12,6 +12,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseDotenv } from 'dotenv';
+import type { Sql } from 'postgres';
 
 export const DEFAULT_SOURCE_ENV = join(homedir(), '.watts', 'production.env');
 export const DEFAULT_DEST = join(homedir(), 'Desktop', 'WATTS production backup');
@@ -57,12 +58,18 @@ export function withDatabase(url: string, db: string): string {
 
 export const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
+/** Newest complete snapshot. A backup that stopped midway has no manifest.json and is skipped. */
 export function latestSnapshot(dest: string): string {
 	const dir = join(dest, 'snapshots');
-	const all = existsSync(dir) ? readdirSync(dir).sort() : [];
-	if (!all.length) throw new Error(`No snapshots in ${dir} — run the backup first.`);
+	const all = existsSync(dir) ? readdirSync(dir).filter((s) => existsSync(join(dir, s, 'manifest.json'))).sort() : [];
+	if (!all.length) throw new Error(`No complete snapshots in ${dir} — run the backup first.`);
 	return join(dir, all[all.length - 1]);
 }
+
+/** Quote a string as an SQL literal (for statements that take no parameters, e.g. COMMENT). */
+export const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
+
+export const fmtStamp = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
 
 export const fmtBytes = (n: number) =>
 	n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} KB`;
@@ -145,3 +152,40 @@ export function parsePgArray(literal: string): (string | null)[] {
 
 export const STRING_TYPES = new Set(['text', 'varchar', 'bpchar', 'citext']);
 export const STRING_ARRAY_TYPES = new Set(['_text', '_varchar']);
+
+// ---------------------------------------------------------------------------
+// Mirror age: the restore stamps the mirror database's COMMENT with the snapshot it came from.
+// ---------------------------------------------------------------------------
+
+export const STALE_DAYS = 7;
+
+export interface MirrorInfo {
+	snapshot: string;
+	/** when the production backup was taken (manifest.createdAt) */
+	backupCreatedAt: string;
+	restoredAt: string;
+	scrubbed: boolean;
+}
+
+export async function readMirrorInfo(sql: Sql): Promise<MirrorInfo | null> {
+	const [row] = await sql`select shobj_description(oid, 'pg_database') as c from pg_database where datname = current_database()`;
+	try {
+		return (JSON.parse(String(row?.c)) as { watts_mirror?: MirrorInfo }).watts_mirror ?? null;
+	} catch {
+		return null; // restored before the age stamp existed
+	}
+}
+
+export async function writeMirrorInfo(sql: Sql, db: string, info: MirrorInfo) {
+	await sql.unsafe(`comment on database ${ident(db)} is ${literal(JSON.stringify({ watts_mirror: info }))}`);
+}
+
+/** "backup from 2026-10-06 01:20 UTC (23 days old)", plus a refresh hint once it's stale. */
+export function describeMirrorAge(info: MirrorInfo | null): string[] {
+	if (!info) return ['  ! age unknown (restored before age tracking) — refresh it with: pnpm mirror:refresh'];
+	const days = (Date.now() - Date.parse(info.backupCreatedAt)) / 86_400_000;
+	const age = days < 1 / 24 ? 'just now' : days < 1 ? `${Math.round(days * 24)} h old` : `${Math.floor(days)} day${Math.floor(days) === 1 ? '' : 's'} old`;
+	const lines = [`  backup from ${fmtStamp(info.backupCreatedAt)} (${age})${info.scrubbed ? ', scrubbed' : ''}`];
+	if (days > STALE_DAYS) lines.push(`  ! older than ${STALE_DAYS} days — refresh it with: pnpm mirror:refresh`);
+	return lines;
+}
