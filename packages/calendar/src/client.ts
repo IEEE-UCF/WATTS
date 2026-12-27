@@ -38,7 +38,11 @@ export interface CalendarEventInput {
 	/** Native Google Calendar event-label id (UUID) or null — the real colour driver here. */
 	googleLabelId?: string | null;
 	/** Our `events.id` — the durable link, written to extendedProperties.private. */
-	wattsEventId: string;
+	wattsEventId?: string;
+	/** Our `event_series.id`, on a repeating event. */
+	wattsSeriesId?: string;
+	/** Google `recurrence` lines (RRULE / EXDATE) — makes this a repeating event. */
+	recurrence?: string[];
 	/** Label slug — written to extendedProperties.shared for Google-side filtering. */
 	wattsLabel?: string | null;
 }
@@ -98,10 +102,14 @@ function buildBody(input: CalendarEventInput): Record<string, unknown> {
 		description: input.description ?? '',
 		location: input.location ?? '',
 		extendedProperties: {
-			private: { wattsEventId: input.wattsEventId },
+			private: {
+				...(input.wattsEventId ? { wattsEventId: input.wattsEventId } : {}),
+				...(input.wattsSeriesId ? { wattsSeriesId: input.wattsSeriesId } : {}),
+			},
 			shared: input.wattsLabel ? { wattsLabel: input.wattsLabel } : {},
 		},
 	};
+	if (input.recurrence) body.recurrence = input.recurrence;
 
 	if (input.allDay) {
 		const startDate = dateOnly(input.start);

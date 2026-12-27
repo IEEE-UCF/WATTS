@@ -373,6 +373,30 @@ export const EventLabels = pgTable("event_labels", {
 	unique("event_labels_slug_unique").on(table.slug),
 ]);
 
+// EventSeries: one row per recurring event, mirroring a Google Calendar recurring
+// event. `recurrence` is Google's own array (RRULE + an EXDATE per deleted date). Each
+// date is still a normal `events` row (check-in, photos, its own page), linked by
+// events.series_id + events.original_start_time; rows exist up to `materialized_until`
+// and are topped up as time passes (@watts/core/event-series).
+export const EventSeries = pgTable("event_series", {
+	id: uuid("id").defaultRandom().primaryKey().notNull(),
+	recurrence: jsonb("recurrence").$type<string[]>().notNull(),
+	// DTSTART: the first occurrence's start/end. end - start = every occurrence's length.
+	startTime: timestamp("start_time", { withTimezone: true, mode: 'string' }).notNull(),
+	endTime: timestamp("end_time", { withTimezone: true, mode: 'string' }),
+	timeZone: varchar("time_zone", { length: 64 }).default('America/New_York').notNull(),
+	allDay: boolean("all_day").default(false).notNull(),
+	// false once the series was turned back into a one-off ("Does not repeat").
+	active: boolean("active").default(true).notNull(),
+	googleCalendarEventId: varchar("google_calendar_event_id", { length: 256 }),
+	materializedUntil: timestamp("materialized_until", { withTimezone: true, mode: 'string' }).notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("event_series_idx_google_calendar_event_id").using("btree", table.googleCalendarEventId.asc().nullsLast().op("text_ops")),
+	index("event_series_idx_materialized_until").using("btree", table.materializedUntil.asc().nullsLast().op("timestamptz_ops")),
+]);
+
 // Events
 export const Events = pgTable("events", {
 	id: uuid().defaultRandom().primaryKey().notNull(),
@@ -413,6 +437,11 @@ export const Events = pgTable("events", {
 	// Per-event Discord reminder settings; unset keys use the defaults in
 	// @watts/core/event-notifications. Sent reminders are logged in event_notifications.
 	notificationSettings: jsonb("notification_settings").$type<EventNotificationSettings>().default({}).notNull(),
+
+	// ── Recurring series (Google-style) ──
+	seriesId: uuid("series_id"),
+	// The date the series rule gave this occurrence (Google's originalStartTime).
+	originalStartTime: timestamp("original_start_time", { withTimezone: true, mode: 'string' }),
 }, (table) => [
 	index("events_idx_committee_id").using("btree", table.committeeId.asc().nullsLast().op("uuid_ops")),
 	index("events_idx_created_at").using("btree", table.createdAt.asc().nullsLast().op("timestamptz_ops")),
@@ -425,6 +454,12 @@ export const Events = pgTable("events", {
 	index("events_idx_label_id").using("btree", table.labelId.asc().nullsLast().op("uuid_ops")),
 	index("events_idx_google_calendar_event_id").using("btree", table.googleCalendarEventId.asc().nullsLast().op("text_ops")),
 	index("events_idx_is_global").using("btree", table.isGlobal.asc().nullsLast().op("bool_ops")),
+	index("events_idx_series").using("btree", table.seriesId.asc().nullsLast().op("uuid_ops"), table.originalStartTime.asc().nullsLast().op("timestamptz_ops")),
+	foreignKey({
+		columns: [table.seriesId],
+		foreignColumns: [EventSeries.id],
+		name: "events_series_id_event_series_id_fk",
+	}).onDelete("set null"),
 	foreignKey({
 		columns: [table.committeeId],
 		foreignColumns: [Committees.id],

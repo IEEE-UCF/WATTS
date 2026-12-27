@@ -4,6 +4,7 @@ import {
 	Events,
 	EventAttendees,
 	EventLabels,
+	EventSeries,
 	EventPhotos,
 	Members,
 	RoomReservations,
@@ -41,6 +42,11 @@ export interface CreateEventInput {
 	pingCreatorOnUpdate?: boolean;
 	/** Discord reminder settings (see ./event-notifications); unset keys use defaults. */
 	notificationSettings?: EventNotificationSettings;
+	/**
+	 * Google-style recurrence lines (["RRULE:FREQ=WEEKLY;BYDAY=TU"]) — makes this the
+	 * first occurrence of a repeating series. On update, null = stop repeating.
+	 */
+	recurrence?: string[] | null;
 }
 
 export type UpdateEventInput = Partial<CreateEventInput>;
@@ -252,7 +258,9 @@ export async function createEvent(
 	input: CreateEventInput,
 	opts: { createdByUserId?: string | null } = {},
 ) {
-	const [event] = await db
+	// Refuse a bad repeat rule before anything is written.
+	if (input.recurrence?.length) (await import('./event-series')).validateRecurrence(input.recurrence);
+	const [inserted] = await db
 		.insert(Events)
 		.values({
 			title: input.title,
@@ -275,6 +283,7 @@ export async function createEvent(
 			notificationSettings: input.notificationSettings ?? {},
 		})
 		.returning();
+	const event = inserted!;
 
 	if (input.roomReservationStatus && input.roomReservationStatus !== 'none') {
 		await db.insert(RoomReservations).values({
@@ -290,11 +299,47 @@ export async function createEvent(
 		});
 	}
 
+	if (input.recurrence?.length) {
+		const { startSeriesFromEvent } = await import('./event-series');
+		await startSeriesFromEvent(db, event.id, input.recurrence);
+	}
+
 	const synced = await syncEventToGoogle(db, event.id);
 	return { event: synced ?? event };
 }
 
-export async function updateEvent(db: WattsDb, id: string, data: UpdateEventInput) {
+/**
+ * Edit an event. On a date of a repeating event the change applies to it and every
+ * date after it. Setting `recurrence` on a one-off event makes it repeat from here.
+ */
+export async function updateEvent(
+	db: WattsDb,
+	id: string,
+	data: UpdateEventInput,
+) {
+	const [current] = await db.select().from(Events).where(eq(Events.id, id)).limit(1);
+	if (!current) throw new DomainError('NOT_FOUND', 'Event not found');
+
+	if (current.seriesId) {
+		const { updateSeriesOccurrence } = await import('./event-series');
+		return updateSeriesOccurrence(db, current, data);
+	}
+
+	if (data.recurrence?.length) (await import('./event-series')).validateRecurrence(data.recurrence);
+	const event = await applyEventPatch(db, id, data);
+	if (data.recurrence?.length) {
+		const { startSeriesFromEvent } = await import('./event-series');
+		await startSeriesFromEvent(db, id, data.recurrence);
+	}
+	const synced = await syncEventToGoogle(db, event.id);
+	return { event: synced ?? event };
+}
+
+/**
+ * Write an edit to one event row (+ its room reservation) without touching Google.
+ * Shared by single events and by series edits. `recurrence` is ignored here.
+ */
+export async function applyEventPatch(db: WattsDb, id: string, data: UpdateEventInput) {
 	const patch: Record<string, unknown> = { updatedAt: new Date().toISOString() };
 	if (data.title !== undefined) {
 		patch.title = data.title;
@@ -350,8 +395,8 @@ export async function updateEvent(db: WattsDb, id: string, data: UpdateEventInpu
 				.update(RoomReservations)
 				.set({
 					status: data.roomReservationStatus,
-					room: data.roomReservationRoom ?? existing[0].room,
-					reservationNumber: data.roomReservationNumber ?? existing[0].reservationNumber,
+					room: data.roomReservationRoom ?? existing[0]!.room,
+					reservationNumber: data.roomReservationNumber ?? existing[0]!.reservationNumber,
 					isManualOverride: true,
 					updatedAt: new Date().toISOString(),
 				})
@@ -369,8 +414,7 @@ export async function updateEvent(db: WattsDb, id: string, data: UpdateEventInpu
 		}
 	}
 
-	const synced = await syncEventToGoogle(db, event.id);
-	return { event: synced ?? event };
+	return event;
 }
 
 /**
@@ -382,6 +426,11 @@ export async function updateEvent(db: WattsDb, id: string, data: UpdateEventInpu
 export async function deleteEvent(db: WattsDb, id: string) {
 	const [event] = await db.select().from(Events).where(eq(Events.id, id)).limit(1);
 	if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
+
+	if (event.seriesId) {
+		const { deleteSeriesOccurrence } = await import('./event-series');
+		return deleteSeriesOccurrence(db, event);
+	}
 
 	if (event.googleCalendarEventId) {
 		try {
@@ -414,6 +463,11 @@ export async function restoreEvent(db: WattsDb, id: string) {
 	if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
 	if (event.active) return { event };
 
+	if (event.seriesId) {
+		const { restoreSeriesOccurrence } = await import('./event-series');
+		return restoreSeriesOccurrence(db, event);
+	}
+
 	await db
 		.update(Events)
 		.set({ active: true, updatedAt: new Date().toISOString() })
@@ -432,6 +486,11 @@ export async function restoreEvent(db: WattsDb, id: string) {
 export async function hardDeleteEvent(db: WattsDb, id: string) {
 	const [event] = await db.select().from(Events).where(eq(Events.id, id)).limit(1);
 	if (!event) throw new DomainError('NOT_FOUND', 'Event not found');
+
+	if (event.seriesId) {
+		const { hardDeleteSeriesOccurrence } = await import('./event-series');
+		return hardDeleteSeriesOccurrence(db, event);
+	}
 
 	if (event.googleCalendarEventId) {
 		try {
@@ -455,40 +514,16 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 	const [event] = await db.select().from(Events).where(eq(Events.id, id)).limit(1);
 	if (!event) return null;
 
-	let label:
-		| { name: string; slug: string; colorId: string | null; googleLabelId: string | null }
-		| null = null;
-	if (event.labelId) {
-		const [row] = await db
-			.select({
-				name: EventLabels.name,
-				slug: EventLabels.slug,
-				colorId: EventLabels.colorId,
-				googleLabelId: EventLabels.googleLabelId,
-			})
-			.from(EventLabels)
-			.where(eq(EventLabels.id, event.labelId))
-			.limit(1);
-		label = row ?? null;
+	// An occurrence of a repeating event syncs through its series' recurring master.
+	if (event.seriesId) {
+		const { syncOccurrenceToGoogle } = await import('./event-series');
+		return syncOccurrenceToGoogle(db, event);
 	}
 
 	try {
-		const { createCalendarClient, withCategoryPrefix } = await import('@watts/calendar');
+		const { createCalendarClient } = await import('@watts/calendar');
 		const client = createCalendarClient();
-		const payload = {
-			// "[Social] Board Game Night" on Google; our stored title stays as typed.
-			summary: withCategoryPrefix(event.title, label?.name),
-			description: event.description,
-			location: event.location,
-			start: event.startTime,
-			end: event.endTime,
-			timeZone: event.timeZone,
-			allDay: event.allDay,
-			colorId: label?.colorId ?? null,
-			googleLabelId: label?.googleLabelId ?? null,
-			wattsEventId: event.id,
-			wattsLabel: label?.slug ?? null,
-		};
+		const payload = await googlePayloadFor(db, event);
 
 		const result = event.googleCalendarEventId
 			? await client.updateEvent(event.googleCalendarEventId, payload)
@@ -514,6 +549,47 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 			.returning();
 		return updated ?? event;
 	}
+}
+
+/**
+ * The Google Calendar body for one event row: "[Category] Title", its category colour /
+ * native label, and its own times. Series masters reuse it with the series' times.
+ */
+export async function googlePayloadFor(
+	db: WattsDb,
+	event: typeof Events.$inferSelect,
+): Promise<import('@watts/calendar').CalendarEventInput> {
+	let label:
+		| { name: string; slug: string; colorId: string | null; googleLabelId: string | null }
+		| null = null;
+	if (event.labelId) {
+		const [row] = await db
+			.select({
+				name: EventLabels.name,
+				slug: EventLabels.slug,
+				colorId: EventLabels.colorId,
+				googleLabelId: EventLabels.googleLabelId,
+			})
+			.from(EventLabels)
+			.where(eq(EventLabels.id, event.labelId))
+			.limit(1);
+		label = row ?? null;
+	}
+	const { withCategoryPrefix } = await import('@watts/calendar');
+	return {
+		// "[Social] Board Game Night" on Google; our stored title stays as typed.
+		summary: withCategoryPrefix(event.title, label?.name),
+		description: event.description,
+		location: event.location,
+		start: event.startTime,
+		end: event.endTime,
+		timeZone: event.timeZone,
+		allDay: event.allDay,
+		colorId: label?.colorId ?? null,
+		googleLabelId: label?.googleLabelId ?? null,
+		wattsEventId: event.id,
+		wattsLabel: label?.slug ?? null,
+	};
 }
 
 // ─────────────────────────── import from Google ───────────────────────────
@@ -604,6 +680,13 @@ export async function importEventsFromGoogle(db: WattsDb, opts: ImportFromGoogle
 
 	const results: ImportedEventSummary[] = [];
 	const seenSeries = new Set<string>();
+	// Repeating events made on this site: Google lists their dates as instances of our
+	// recurring event — they already exist here, so never import them.
+	const ourSeries = new Set(
+		(await db.select({ g: EventSeries.googleCalendarEventId }).from(EventSeries))
+			.map((r) => r.g)
+			.filter((g): g is string => Boolean(g)),
+	);
 
 	for (const g of googleEvents) {
 		const start = googleStart(g);
@@ -614,6 +697,11 @@ export async function importEventsFromGoogle(db: WattsDb, opts: ImportFromGoogle
 		}
 		if (!start) {
 			results.push({ googleCalendarEventId: g.id, title, start, action: 'skipped', reason: 'no start time' });
+			continue;
+		}
+
+		if (g.recurringEventId && ourSeries.has(g.recurringEventId)) {
+			results.push({ googleCalendarEventId: g.id, title, start, action: 'skipped', reason: 'repeating event made on this site' });
 			continue;
 		}
 

@@ -9,6 +9,14 @@ import { uploadEventFlyer } from '@watts/storage/client';
 import { EventAttendeesSheet } from './event-attendees-sheet';
 import { EventCalendar, monthKeyOf } from './event-calendar';
 import {
+	NO_REPEAT,
+	RepeatSelect,
+	datePartsOf,
+	repeatValueFor,
+	ruleFor,
+	type RepeatValue,
+} from './event-recurrence';
+import {
 	EMPTY_FILTERS,
 	EventFilterBar,
 	hasActiveFilters,
@@ -311,6 +319,8 @@ interface FormState {
 	officerReminderMinutes: number;
 	wrapUp: boolean;
 	wrapUpDelayHours: number;
+	/** Google-style repeat: preset or custom RRULE. */
+	repeat: RepeatValue;
 }
 
 /** Defaults mirror @watts/core/event-notifications (not imported: it's server code). */
@@ -346,11 +356,13 @@ function emptyForm(day?: string): FormState {
 		officerReminderMinutes: OFFICER_REMINDER_DEFAULT_MINUTES,
 		wrapUp: true,
 		wrapUpDelayHours: WRAP_UP_DEFAULT_DELAY_HOURS,
+		repeat: NO_REPEAT,
 	};
 }
 
 function fromEvent(ev: AdminEvent): FormState {
 	return {
+		repeat: repeatValueFor(ev.series?.rule, datePartsOf(toLocalInput(ev.startTimeRaw))),
 		title: ev.title,
 		location: ev.location,
 		description: ev.description,
@@ -403,6 +415,8 @@ function EventForm({
 	const create = trpc.event.create.useMutation();
 	const update = trpc.event.update.useMutation();
 	const pending = create.isPending || update.isPending || uploadingFlyer;
+	const startDate = datePartsOf(form.startTime);
+	const rule = ruleFor(form.repeat, startDate);
 	const error = create.error?.message ?? update.error?.message ?? null;
 
 	function set<K extends keyof FormState>(key: K, value: FormState[K]) {
@@ -440,6 +454,8 @@ function EventForm({
 				wrapUp: form.wrapUp,
 				wrapUpDelayHours: form.wrapUpDelayHours,
 			},
+			// One-off → repeating sends the rule; on a series, null means "stop repeating".
+			recurrence: rule ? [rule] : editing?.series ? null : undefined,
 		};
 		let eventId: string | undefined;
 		try {
@@ -558,6 +574,25 @@ function EventForm({
 									onChange={(e) => set('endTime', e.target.value)}
 									className={field}
 								/>
+							</label>
+							<label className="block sm:col-span-2">
+								<span className="mb-1 block text-xs text-muted-foreground">
+									Repeat
+								</span>
+								<RepeatSelect
+									value={form.repeat}
+									onChange={(v) => set('repeat', v)}
+									start={startDate}
+									allDay={form.allDay}
+									timeZone={form.timeZone}
+									className={field}
+								/>
+								{editing?.series && (
+									<span className="mt-1 block text-xs text-muted-foreground-dim">
+										Repeats: {editing.series.summary}. Changes apply to this
+										date and every date after it.
+									</span>
+								)}
 							</label>
 							<label className="block">
 								<span className="mb-1 block text-xs text-muted-foreground">
@@ -1067,7 +1102,12 @@ export function EventManager({
 		try {
 			if (mode === 'archive') {
 				await del.mutateAsync({ id: ev.id });
-				setBanner({ kind: 'ok', text: `Archived “${ev.title}”.` });
+				setBanner({
+					kind: 'ok',
+					text: ev.series
+						? `Deleted the ${ev.startTime} date of “${ev.title}”. The rest of the series stays.`
+						: `Archived “${ev.title}”.`,
+				});
 			} else {
 				await hardDel.mutateAsync({ id: ev.id });
 				setBanner({ kind: 'ok', text: `Permanently deleted “${ev.title}”.` });
@@ -1562,6 +1602,15 @@ export function EventManager({
 											>
 												{ev.title}
 											</a>
+											{ev.series && (
+												<span
+													title={ev.series.summary ?? 'Repeating event'}
+													aria-label={`Repeats: ${ev.series.summary ?? 'yes'}`}
+													className="ml-2 text-xs text-muted-foreground"
+												>
+													↻
+												</span>
+											)}
 											{!ev.active && (
 												<span className="ml-2 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground uppercase">
 													archived
@@ -1840,11 +1889,10 @@ export function EventManager({
 									Archive “{pendingDelete.ev.title}”?
 								</h3>
 								<p className="mb-5 text-sm text-muted-foreground">
-									It's removed from the website
-									{pendingDelete.ev.googleCalendarEventId
-										? ' and Google Calendar'
-										: ''}
-									, but kept here with its attendee history. You can restore or
+									{pendingDelete.ev.series
+										? 'Only this date is removed (here and on Google Calendar); the rest of the repeating event stays. '
+										: `It's removed from the website${pendingDelete.ev.googleCalendarEventId ? ' and Google Calendar' : ''}. `}
+									It's kept here with its attendee history. You can restore or
 									permanently delete it from “Show archived”.
 								</p>
 								<div className="flex justify-end gap-3">
@@ -1858,7 +1906,7 @@ export function EventManager({
 									<button
 										type="button"
 										disabled={deleteBusy}
-										onClick={confirmDelete}
+										onClick={() => void confirmDelete()}
 										className="rounded-md bg-red-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
 									>
 										{deleteBusy ? 'Archiving…' : 'Archive event'}
@@ -1907,7 +1955,7 @@ export function EventManager({
 											deleteBusy ||
 											purgeText.trim() !== pendingDelete.ev.title.trim()
 										}
-										onClick={confirmDelete}
+										onClick={() => void confirmDelete()}
 										className="rounded-md bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40"
 									>
 										{deleteBusy ? 'Deleting…' : 'Permanently delete'}

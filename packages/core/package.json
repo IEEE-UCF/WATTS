@@ -12,6 +12,7 @@
     "./event-notifications": "./src/event-notifications.ts",
     "./event-page": "./src/event-page.ts",
     "./event-path": "./src/event-path.ts",
+    "./event-series": "./src/event-series.ts",
     "./events": "./src/events.ts",
     "./meetings": "./src/meetings.ts",
     "./merch": "./src/merch.ts",
