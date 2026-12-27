@@ -27,8 +27,7 @@ export interface EventSummary {
 	timeZone: string;
 	location: string;
 	flyerUrl: string | null;
-	/** `tag` is the short "[Tag]" calendar prefix, when the category has one. */
-	label: { name: string; hex: string | null; tag: string | null } | null;
+	label: { name: string; hex: string | null } | null;
 	/** Past events only; null for upcoming ones. */
 	attendanceCount: number | null;
 }
@@ -74,7 +73,6 @@ const summaryColumns = {
 	flyerUrl: Events.flyerUrl,
 	labelName: EventLabels.name,
 	labelHex: EventLabels.hex,
-	labelTag: EventLabels.titleTag,
 };
 
 interface SummaryRow {
@@ -90,7 +88,6 @@ interface SummaryRow {
 	flyerUrl: string | null;
 	labelName: string | null;
 	labelHex: string | null;
-	labelTag: string | null;
 }
 
 async function attendanceCounts(db: WattsDb, eventIds: string[]): Promise<Map<string, number>> {
@@ -115,7 +112,7 @@ function toSummary(r: SummaryRow, counts: Map<string, number>, now: number): Eve
 		timeZone: r.timeZone,
 		location: r.location,
 		flyerUrl: r.flyerUrl,
-		label: r.labelName ? { name: r.labelName, hex: r.labelHex, tag: r.labelTag } : null,
+		label: r.labelName ? { name: r.labelName, hex: r.labelHex } : null,
 		attendanceCount: endOf(r) < now ? (counts.get(r.id) ?? 0) : null,
 	};
 }

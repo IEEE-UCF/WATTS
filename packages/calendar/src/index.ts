@@ -10,9 +10,6 @@ export {
 	isGoogleColorId,
 	toGoogleColorId,
 	SEED_EVENT_LABELS,
-	TITLE_TAG_MAX,
-	withTitleTag,
-	splitTitleTag,
 	type GoogleColorId,
 } from './labels';
 export {

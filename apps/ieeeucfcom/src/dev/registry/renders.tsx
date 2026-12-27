@@ -112,7 +112,7 @@ function sampleEvent(id: string, days: number, title: string, attended?: number)
 		timeZone: 'America/New_York',
 		location: 'Sample building, room 101',
 		flyerUrl: days < 0 ? null : '/events/gbm.png',
-		label: { name: 'Workshop', hex: null, tag: 'Workshop' },
+		label: { name: 'Workshop', hex: null },
 		attendanceCount: days < 0 ? (attended ?? 0) : null,
 	};
 }
@@ -473,7 +473,7 @@ export const renders: Record<string, Render> = {
 					...base,
 					slug: 'sample',
 					flyerUrl: '/events/gbm.png',
-					label: { name: 'General Body Meeting', hex: null, tag: 'GBM' },
+					label: { name: 'General Body Meeting', hex: null },
 					description:
 						'Sample description from the event form. Sponsors give short talks, then tables open for résumé reviews.',
 					rsvpLink: p.rsvp === false ? null : 'https://example.com/rsvp',

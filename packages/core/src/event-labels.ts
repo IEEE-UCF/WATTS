@@ -2,17 +2,14 @@
 // Staff CRUD these in /admin/events/labels; events reference a label by id and the
 // calendar sync maps `label.colorId` → Google Calendar colorId.
 
-import { and, asc, eq, gte, isNotNull } from 'drizzle-orm';
+import { asc, eq } from 'drizzle-orm';
 import type { WattsDb } from '@watts/db';
-import { EventLabels, Events } from '@watts/db/schema';
+import { EventLabels } from '@watts/db/schema';
 import { DomainError } from './errors';
-import { syncEventToGoogle } from './events';
 
 export interface CreateLabelInput {
 	name: string;
 	slug: string;
-	/** Short "[Tag]" prefixed to the title on Google, e.g. "Social". Null/blank = none. */
-	titleTag?: string | null;
 	colorId?: string | null;
 	/** Native Google Calendar event-label UUID (for calendars using Event Labels). */
 	googleLabelId?: string | null;
@@ -28,16 +25,6 @@ function assertSlug(slug: string) {
 	if (!SLUG_RE.test(slug) || slug.length > 32) {
 		throw new DomainError('BAD_REQUEST', 'Slug must be kebab-case, ≤32 chars (a-z, 0-9, -)');
 	}
-}
-
-/** Trim a tag; blank → null. Brackets are added by the sync, so they can't be in the tag. */
-function normalizeTitleTag(tag: string | null | undefined): string | null | undefined {
-	if (tag === undefined) return undefined;
-	const t = tag?.trim() ?? '';
-	if (!t) return null;
-	if (/[[\]]/u.test(t)) throw new DomainError('BAD_REQUEST', 'Leave the [ ] brackets off the tag');
-	if (t.length > 24) throw new DomainError('BAD_REQUEST', 'Tag must be 24 characters or fewer');
-	return t;
 }
 
 /** All labels, active first then by sortOrder. Pass `activeOnly` for form selects. */
@@ -66,7 +53,6 @@ export async function createLabel(db: WattsDb, input: CreateLabelInput) {
 		.values({
 			name: input.name,
 			slug: input.slug,
-			titleTag: normalizeTitleTag(input.titleTag) ?? null,
 			colorId: input.colorId ?? null,
 			googleLabelId: input.googleLabelId ?? null,
 			hex: input.hex ?? null,
@@ -89,48 +75,13 @@ export async function updateLabel(db: WattsDb, id: string, data: UpdateLabelInpu
 		}
 	}
 
-	const titleTag = normalizeTitleTag(data.titleTag);
-	const [before] = await db
-		.select({ titleTag: EventLabels.titleTag })
-		.from(EventLabels)
-		.where(eq(EventLabels.id, id))
-		.limit(1);
-	if (!before) throw new DomainError('NOT_FOUND', 'Label not found');
-
 	const [label] = await db
 		.update(EventLabels)
-		.set({
-			...data,
-			...(titleTag !== undefined ? { titleTag } : {}),
-			updatedAt: new Date().toISOString(),
-		})
+		.set({ ...data, updatedAt: new Date().toISOString() })
 		.where(eq(EventLabels.id, id))
 		.returning();
 	if (!label) throw new DomainError('NOT_FOUND', 'Label not found');
-
-	// The tag is part of every Google title in this category — re-push the upcoming ones.
-	let resynced = 0;
-	if (titleTag !== undefined && titleTag !== before.titleTag) {
-		resynced = await resyncUpcomingInLabel(db, id);
-	}
-	return { label, resynced };
-}
-
-/** Re-push this category's upcoming, already-linked events to Google. Returns how many. */
-async function resyncUpcomingInLabel(db: WattsDb, labelId: string): Promise<number> {
-	const rows = await db
-		.select({ id: Events.id })
-		.from(Events)
-		.where(
-			and(
-				eq(Events.labelId, labelId),
-				eq(Events.active, true),
-				isNotNull(Events.googleCalendarEventId),
-				gte(Events.startTime, new Date().toISOString()),
-			),
-		);
-	for (const r of rows) await syncEventToGoogle(db, r.id);
-	return rows.length;
+	return { label };
 }
 
 /**

@@ -35,7 +35,6 @@
 		"@watts/api": "workspace:*",
 		"@watts/auth": "workspace:*",
 		"@watts/bot-signals": "workspace:*",
-		"@watts/calendar": "workspace:*",
 		"@watts/config": "workspace:*",
 		"@watts/core": "workspace:*",
 		"@watts/db": "workspace:*",

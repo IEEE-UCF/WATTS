@@ -7,7 +7,7 @@ import {
 	setLabelActive,
 	syncNativeLabelsFromGoogle,
 } from '@watts/core/event-labels';
-import { createCalendarClient, GOOGLE_COLOR_IDS, TITLE_TAG_MAX } from '@watts/calendar';
+import { createCalendarClient, GOOGLE_COLOR_IDS } from '@watts/calendar';
 import { mapDomainError } from '../map-domain-error';
 
 const manageEvents = capabilityProcedure('manage_events');
@@ -21,7 +21,6 @@ const hex = z
 const labelCreateSchema = z.object({
 	name: z.string().min(1).max(64),
 	slug: z.string().min(1).max(32),
-	titleTag: z.string().max(TITLE_TAG_MAX).nullish(),
 	colorId,
 	googleLabelId: z.string().max(64).nullish(),
 	hex,

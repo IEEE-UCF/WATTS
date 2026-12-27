@@ -5,8 +5,7 @@
   "description": "Google Calendar sync client for WATTS — service-account auth, event CRUD, label→colorId mapping. Framework-neutral: no next / react / @trpc / drizzle.",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./labels": "./src/labels.ts"
+    ".": "./src/index.ts"
   },
   "dependencies": {
     "@watts/config": "workspace:*",
