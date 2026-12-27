@@ -157,8 +157,11 @@ try {
 	// 1. create
 	const { first, seriesId } = await newSeries('Recurrence Check');
 	let rows = await seriesRows(seriesId);
-	check('create: a year of weekly dates', rows.length >= 52 && rows.length <= 54, rows.length);
+	// Every Tuesday from the first date to a year from today.
+	const expected = Math.floor((Date.now() + 365 * 86_400_000 - Date.parse(first.startTime)) / (7 * 86_400_000)) + 1;
+	check('create: a year of weekly dates', Math.abs(rows.length - expected) <= 1, { got: rows.length, expected });
 	check('create: the created event is the first date', rows[0]!.id === first.id && rows[0]!.originalStartTime === first.startTime);
+	check('create: no date created twice', new Set(rows.map((r) => r.originalStartTime)).size === rows.length, rows.length);
 	check('create: every date a Tuesday at 7:00', rows.every((r) => weekdayOf(utcToWall(r.startTime, NY)) === 'TU' && localHm(r.startTime) === '19:00'));
 	const total = rows.length;
 

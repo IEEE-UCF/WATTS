@@ -339,8 +339,10 @@ export async function startSeriesFromEvent(db: WattsDb, eventId: string, recurre
 		.set({ seriesId: series.id, originalStartTime: ev.startTime, googleCalendarEventId: null, updatedAt: iso(Date.now()) })
 		.where(eq(Events.id, ev.id));
 
-	// The first event is always the first date; the rest come from the rule.
-	await insertOccurrences(db, series, ev, expandOccurrences(series, ms(ev.startTime) + 1, horizon));
+	// The first event is always the first date; the rest come from the rule. (Expansion
+	// works to the second, so filter the first date out rather than starting 1 ms later.)
+	const rest = expandOccurrences(series, ms(ev.startTime), horizon).filter((st) => ms(st) > ms(ev.startTime));
+	await insertOccurrences(db, series, ev, rest);
 	return series;
 }
 
@@ -611,7 +613,8 @@ export async function extendRecurringSeries(db: WattsDb, now = Date.now()): Prom
 		if (!claimed) continue;
 		const template = await latestRow(db, s.id);
 		if (!template) continue;
-		const starts = expandOccurrences(s, ms(s.materializedUntil) + 1, horizon);
+		const after = ms(s.materializedUntil);
+		const starts = expandOccurrences(s, after, horizon).filter((st) => ms(st) > after);
 		await insertOccurrences(db, claimed, template, starts);
 		created += starts.length;
 	}
