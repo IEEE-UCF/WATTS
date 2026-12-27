@@ -40,7 +40,7 @@ talks to. Source: `apps/dbot/src/commands/**`.
 | `/larry` | general | GUEST | — | — (static gif) |
 | `/resume` | general | GUEST | — | Discord (avatar fetch) |
 | `/help` | general | GUEST | — | in-memory command list |
-| `/events` | general | GUEST | — | **Google Calendar ICS feed** |
+| `/events` | general | GUEST | — | **DB**: events |
 | `/assistance` | general | GUEST | `type`, `title`, `message` | `#assistance` + assistance roles |
 | `/whois` | general | GUEST | `user?`, `name?` | **DB**: members, committee_members, committees, project_members, projects, event_attendees, events |
 | `/info` | general | GUEST | — (menu) | **DB**: members, committees, committee_members, projects, project_members, events |
@@ -79,11 +79,13 @@ Builds an embed of every loaded command grouped by category, each line
 is `ADMINISTRATOR`. Reads the in-memory command collection; no DB. Cooldown 5s.
 
 ### `/events`
-Fetches the public **Google Calendar ICS feed** (`CALENDAR_ICAL_URL`) via
-`Calendar.fetchCalendarEvents()` — recurring events are expanded with RRULE/EXDATE,
-3-month horizon — then filters to the **next 7 days** and lists each with a
-Discord timestamp, relative time, location, and duration. Not the DB `events`
-table (that migration is future work). Cooldown 5s.
+Lists the website's events for the **next 7 days**, read from the shared `events`
+table: the same events as the site's public feed (active, not hidden), including
+ones already in progress. Each shows a Discord timestamp and relative time (or
+"happening now"), location, duration and a link to its event page. All-day events
+show their dates only. At most 25 are listed (Discord's limit), with a link to the
+full list. Built by `modules/events/upcomingEvents.ts`, shared with the weekly
+board. Cooldown 5s.
 
 ### `/assistance`
 | option | required | notes |

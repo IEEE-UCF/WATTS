@@ -81,7 +81,6 @@ interface Config {
 		footer: string;
 	};
 	postgres: string;
-	calendarURLs?: string[];
 	owners: {
 		id: string;
 		name: string;
@@ -161,10 +160,6 @@ const config: Config = {
 	},
 
 	postgres: process.env.DATABASE_URL ?? '',
-
-	calendarURLs: [
-		process.env.CALENDAR_ICAL_URL ?? 'https://calendar.google.com/calendar/ical/ieee.ucf%40gmail.com/public/basic.ics',
-	],
 
 	owners: [
 		{

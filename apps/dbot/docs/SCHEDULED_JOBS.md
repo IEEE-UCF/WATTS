@@ -13,8 +13,8 @@ for as long as the process lives.
 
 | Job | Every | Enabled by | Reads | Writes | Source |
 |---|---|---|---|---|---|
-| **Weekly events board** | `EVENTS_AUTOMATION_INTERVAL_MINS` (def. 30 min) | `EVENTS_AUTOMATION_ENABLED=true` | Google Calendar ICS | edits 1 pinned embed in `CHANNEL_CALENDAR_ID` | `modules/calendar/eventsAutomation.ts` → `updateWeeklyBoard()` |
-| **Event reminders** | 5 min (hard-coded) | `EVENT_REMINDERS_ENABLED` ≠ `false` (default on) | Google Calendar ICS | posts / deletes reminder embeds in `CHANNEL_REMINDERS_ID`, pings `ROLE_REMINDER_ID` | `eventsAutomation.ts` → `checkUpcomingEvents()` |
+| **Weekly events board** | `EVENTS_AUTOMATION_INTERVAL_MINS` (def. 30 min) | `EVENTS_AUTOMATION_ENABLED=true` | shared `events` table (same list as `/events`) | edits 1 pinned embed in `CHANNEL_CALENDAR_ID` | `modules/events/eventsAutomation.ts` → `updateWeeklyBoard()` |
+| **Event reminders** | 5 min (hard-coded) | `EVENTS_AUTOMATION_ENABLED=true` and `EVENT_REMINDERS_ENABLED` ≠ `false` | shared `events` table | posts / deletes reminder embeds in `CHANNEL_REMINDERS_ID`, pings `ROLE_REMINDER_ID` | `eventsAutomation.ts` → `checkUpcomingEvents()` |
 | **Discord event sync** | `DISCORD_EVENT_SYNC_INTERVAL_MINS` (def. 15 min) | `DISCORD_EVENT_SYNC_ENABLED=true` | shared `events` table (website is the source of truth) | creates / edits / deletes **guild scheduled events** in `MAIN_SERVER_ID` for rows where `is_global AND active AND NOT hidden`; writes `discord_scheduled_event_id` back | `modules/events/discordEventSync.ts` → `reconcile()` |
 | **Cooldown sweep** | 1 min | always | in-memory | — | `events/clientReady.ts` |
 | **Permission-cache sweep** | 5 min | always | in-memory | — | `events/clientReady.ts` — ⚠️ currently a no-op, see note |
@@ -33,9 +33,9 @@ immediately before starting the interval.
 
 1. `updateWeeklyBoard()` once immediately, then every
    `EVENTS_AUTOMATION_INTERVAL_MINS` minutes.
-2. Each run: `Calendar.fetchCalendarEvents()` (ICS + RRULE/EXDATE expansion) →
-   filter to the next 7 days → build one embed (title, per-event timestamp /
-   relative time / location / duration).
+2. Each run: `fetchUpcomingEvents()` (`modules/events/upcomingEvents.ts`, reading
+   `listUpcomingEvents` from `@watts/core/events`) → events in the next 7 days →
+   `buildEventsEmbed()`, the same embed `/events` replies with.
 3. First run **posts** the embed to `CHANNEL_CALENDAR_ID` and keeps the `Message`
    handle; later runs **edit** that same message. If the handle is lost (restart)
    a new message is posted.
@@ -44,19 +44,25 @@ immediately before starting the interval.
 
 ## Event reminders
 
-Runs every **5 minutes** regardless of `EVENTS_AUTOMATION_INTERVAL_MINS`;
-`checkUpcomingEvents()` returns early unless `EVENT_REMINDERS_ENABLED` is not the
-string `"false"` (so it is **on by default**, even when unset).
+Runs every **5 minutes** regardless of `EVENTS_AUTOMATION_INTERVAL_MINS`, but only
+once events automation has started (`EVENTS_AUTOMATION_ENABLED=true`).
+`checkUpcomingEvents()` also returns early when `EVENT_REMINDERS_ENABLED` is the
+string `"false"`.
 
-For every ICS occurrence:
+These are separate from the officer heads-up and wrap-up reminders
+(`EVENT_NOTIFICATIONS_ENABLED`, see `docs/EVENT-NOTIFICATIONS.md`).
+
+For every timed event starting within `EVENT_REMINDERS_MINUTES` (all-day events
+are skipped):
 - `timeDiff = start − now`
 - **fire** when `timeDiff` is within a 5-minute band ending at
   `EVENT_REMINDERS_MINUTES` (default 60) before start, and no reminder is already
-  tracked for that occurrence id (`uid_startMs`).
+  tracked for that occurrence id (`<event id>_<startMs>`).
 - **fire action**: embed `⏰ Event Starting in <h> hour!` to
-  `CHANNEL_REMINDERS_ID`, content `<@&ROLE_REMINDER_ID>`; track `{eventId,
-  messageId, eventStartTime}`.
-- once `timeDiff < 0`, delete the tracked reminder message.
+  `CHANNEL_REMINDERS_ID`, linking the event page; track `{eventId, messageId,
+  eventStartTime}`. ⚠️ It means to ping `ROLE_REMINDER_ID` but reads a config field
+  that doesn't exist, so no role is pinged (TODO in `sendReminder`).
+- once the event has started, delete the tracked reminder message.
 - `cleanupOnShutdown()` deletes every tracked reminder.
 
 Because the check cadence (5 min) is wider than the fire band (5 min) this can
@@ -92,15 +98,11 @@ timer is cleared. `/leave` also clears it.
 
 The calendar system is being rebuilt. Target shape:
 
-- **`@watts/calendar`** owns ICS fetch + RRULE/EXDATE (moved out of
-  `modules/calendar/main.ts`), consumed by the bot and by `apps/jobs`.
 - A small **job registry** in the bot: each job a module exporting
   `{ name, schedule (cron expr), enabled, run(ctx) }`, wired to `node-cron` (or
   similar) instead of ad-hoc `setInterval`. `clientReady` iterates the registry.
 - Jobs that don't need the gateway (digest emails, DB archival, calendar → DB
   sync) move to the **`apps/jobs`** container on the VPS; gateway-bound jobs
   (board, reminders) stay in the bot.
-- Reminder firing keyed off the shared `events` table once `/events` is migrated
-  off the ICS feed (gated on a Google Calendar API key).
 
 Until then: this file is the source of truth for what's scheduled.
