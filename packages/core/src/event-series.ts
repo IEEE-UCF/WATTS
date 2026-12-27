@@ -8,25 +8,27 @@
 //
 // What staff can do:
 //   • create an event with a repeat rule → the dates are created a year ahead
-//   • edit any date → the change applies to that date and every upcoming one;
-//     a new time or rule moves the series and re-lays the upcoming dates
-//   • set "Does not repeat" → the edited date becomes a one-off, upcoming dates go
+//   • edit any date → "This date only" (it becomes its own event) or "This date and
+//     following" (the series splits there; a new time or rule re-lays the later dates)
+//   • set "Does not repeat" → that date becomes a one-off, the later dates go
 //   • delete / restore / permanently delete a single date
 // Dates are topped up to a year ahead when the admin events list loads.
 
 import * as rrulePkg from 'rrule';
-import { and, asc, desc, eq, gte, inArray, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lt, ne } from 'drizzle-orm';
 import type { WattsDb } from '@watts/db';
 import { EventAttendees, EventPhotos, EventSeries, Events } from '@watts/db/schema';
 import {
 	MAX_OCCURRENCES,
 	buildRule,
+	dateStamp,
 	describeRule,
 	exdateLine,
 	exdateTimes,
 	parseRule,
 	parseStamp,
 	rruleLine,
+	utcStamp,
 	utcToWall,
 	wallToUtc,
 	type Wall,
@@ -408,6 +410,12 @@ export async function syncOccurrenceToGoogle(db: WattsDb, row: EventRow) {
 
 // ─────────────────────────── edit ───────────────────────────
 
+/** "This date only" or "This date and following" — asked when editing a date of a series. */
+export type SeriesEditScope = 'this' | 'following';
+
+/** What Google shows — changing one of these on a single date makes it its own event. */
+const GOOGLE_FIELDS = new Set<string>(['title', 'description', 'location', 'labelId', ...TIMING_FIELDS]);
+
 /** Where the edited date lands: its new start / end / zone. */
 function editedTiming(row: EventRow, data: UpdateEventInput) {
 	const allDay = data.allDay ?? row.allDay;
@@ -417,32 +425,122 @@ function editedTiming(row: EventRow, data: UpdateEventInput) {
 	return { allDay, timeZone, start, dur: end ? ms(end) - ms(start) : null };
 }
 
+function withoutRecurrence(data: UpdateEventInput): UpdateEventInput {
+	const { recurrence: _r, ...rest } = data;
+	void _r;
+	return rest;
+}
+
+function withoutTiming(data: UpdateEventInput): UpdateEventInput {
+	const rest = { ...withoutRecurrence(data) };
+	for (const k of TIMING_FIELDS) delete rest[k];
+	return rest;
+}
+
+/** UNTIL that ends a series just before `slot` (Google's "this and following" split). */
+function untilBefore(slot: string, allDay: boolean): string {
+	if (allDay) return dateStamp(utcToWall(ms(slot) - DAY, 'UTC'));
+	return utcStamp(ms(slot) - 1000);
+}
+
+const exdatesBefore = (s: SeriesRow, slot: string) =>
+	s.recurrence.filter((l) => /^EXDATE/iu.test(l) && [...exdateTimes([l], zoneOf(s))].every((t) => t < ms(slot)));
+const exdatesFrom = (s: SeriesRow, slot: string) =>
+	s.recurrence.filter((l) => /^EXDATE/iu.test(l) && !exdatesBefore(s, slot).includes(l));
+
+/** End a series just before `slot`: COUNT becomes an UNTIL, later EXDATEs go. */
+async function truncateBefore(db: WattsDb, series: SeriesRow, slot: string) {
+	const parts = parseRule(rruleLine(series.recurrence))!;
+	await db
+		.update(EventSeries)
+		.set({
+			recurrence: [
+				buildRule({ ...parts, count: undefined, until: untilBefore(slot, series.allDay) }),
+				...exdatesBefore(series, slot),
+			],
+			updatedAt: iso(Date.now()),
+		})
+		.where(eq(EventSeries.id, series.id));
+}
+
 /**
- * Edit a date of a repeating event. The change applies to this date and every
- * upcoming one (past dates keep their history). A new time moves the whole series —
- * its first date shifts by as many days as this one moved, at the new time of day —
- * and a new rule re-lays the upcoming dates. `recurrence: null` stops the repeat.
+ * Edit a date of a repeating event.
+ *
+ * - `this`: only this date changes. If the change is something Google shows (title,
+ *   place, time, category…), the date leaves the series: its slot is skipped on the
+ *   series (an EXDATE) and it becomes its own one-off event. Other changes (hidden,
+ *   room reservation…) just apply to this row.
+ * - `following`: this date and every date after it change; earlier dates keep their
+ *   details. Like Google, the series splits here (the old one ends the day before) —
+ *   unless this is the first date, then the whole series changes. A new time or rule
+ *   re-lays the dates from here, reusing the rows. `recurrence: null` stops the repeat
+ *   from this date: it becomes a one-off and the later dates go.
  */
-export async function updateSeriesOccurrence(db: WattsDb, row: EventRow, data: UpdateEventInput) {
+export async function updateSeriesOccurrence(
+	db: WattsDb,
+	row: EventRow,
+	data: UpdateEventInput,
+	scope: SeriesEditScope = 'this',
+) {
 	const series = await loadSeries(db, row.seriesId!);
-	if (data.recurrence === null) return stopRepeating(db, series, row, data);
-
+	const slot = row.originalStartTime ?? row.startTime;
 	const changed = changedKeys(row, data);
-	const timingChanged = changed.some((k) => (TIMING_FIELDS as readonly string[]).includes(k));
 	const newRule = data.recurrence ? validateRecurrence(data.recurrence) : null;
-	const ruleChanged = newRule !== null && !sameRule(newRule, series.recurrence);
+	const ruleChanged = data.recurrence === null || (newRule !== null && !sameRule(newRule, series.recurrence));
 
-	// This date: everything but timing (a timing change moves the whole series below).
-	const { recurrence: _r, startTime: _s, endTime: _e, allDay: _a, timeZone: _z, ...fields } = data;
-	void [_r, _s, _e, _a, _z];
-	await applyEventPatch(db, row.id, fields);
+	if (scope === 'this') {
+		if (ruleChanged) {
+			throw new DomainError('BAD_REQUEST', 'To change how an event repeats, choose "This date and following"');
+		}
+		if (changed.some((k) => GOOGLE_FIELDS.has(k))) {
+			await addExdate(db, series, slot);
+			await db.update(Events).set(detached()).where(eq(Events.id, row.id));
+			await applyEventPatch(db, row.id, withoutRecurrence(data));
+			await syncSeriesToGoogle(db, series.id);
+			return { event: await syncEventToGoogle(db, row.id) };
+		}
+		await applyEventPatch(db, row.id, withoutRecurrence(data));
+		const [after] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
+		return { event: after ?? row };
+	}
 
-	// Upcoming dates: the series-wide fields that changed.
-	const now = Date.now();
-	const upcoming = await db
-		.select({ id: Events.id })
-		.from(Events)
-		.where(and(eq(Events.seriesId, series.id), gte(Events.startTime, iso(now))));
+	const isFirst = ms(slot) <= ms(series.startTime);
+	if (data.recurrence === null) return stopRepeatingFrom(db, series, row, data, isFirst);
+
+	// The series this date and the later ones end up in.
+	let target = series;
+	if (!isFirst) {
+		const oldParts = parseRule(rruleLine(series.recurrence))!;
+		let rule = buildRule({ ...oldParts, until: oldParts.until });
+		if (oldParts.count) {
+			// Carry the remaining count over (COUNT includes deleted dates, so count without EXDATEs).
+			const rruleOnly = { ...series, recurrence: [rruleLine(series.recurrence)!] };
+			const used = expandOccurrences(rruleOnly, ms(series.startTime), ms(slot) - 1).length;
+			rule = buildRule({ ...oldParts, count: Math.max(1, oldParts.count - used) });
+		}
+		const [fresh] = await db
+			.insert(EventSeries)
+			.values({
+				recurrence: [rule, ...exdatesFrom(series, slot)],
+				startTime: slot,
+				endTime: row.endTime ? iso(ms(slot) + (ms(row.endTime) - ms(row.startTime))) : null,
+				timeZone: series.timeZone,
+				allDay: series.allDay,
+				materializedUntil: series.materializedUntil,
+			})
+			.returning();
+		target = fresh!;
+		await truncateBefore(db, series, slot);
+		await db
+			.update(Events)
+			.set({ seriesId: target.id, updatedAt: iso(Date.now()) })
+			.where(and(eq(Events.seriesId, series.id), gte(Events.originalStartTime, slot)));
+	}
+
+	// This date's own fields (timing is handled by moving the series below).
+	await applyEventPatch(db, row.id, withoutTiming(data));
+
+	// The other dates in the target series: the series-wide fields that changed.
 	const patch: Record<string, unknown> = {};
 	for (const k of SERIES_FIELDS) {
 		if (!changed.includes(k)) continue;
@@ -450,24 +548,22 @@ export async function updateSeriesOccurrence(db: WattsDb, row: EventRow, data: U
 		patch[k] = v ?? null;
 		if (k === 'title') patch.slug = eventSlug(v as string);
 	}
-	const others = upcoming.map((u) => u.id).filter((id) => id !== row.id);
 	if (Object.keys(patch).length > 0) {
-		for (let i = 0; i < others.length; i += 500) {
-			await db
-				.update(Events)
-				.set({ ...patch, updatedAt: iso(now) })
-				.where(inArray(Events.id, others.slice(i, i + 500)));
-		}
+		await db
+			.update(Events)
+			.set({ ...patch, updatedAt: iso(Date.now()) })
+			.where(and(eq(Events.seriesId, target.id), ne(Events.id, row.id)));
 	}
 
+	const timingChanged = changed.some((k) => (TIMING_FIELDS as readonly string[]).includes(k));
 	if (timingChanged || ruleChanged) {
 		const t = editedTiming(row, data);
-		const oldZone = zoneOf(series);
+		const oldZone = zoneOf(target);
 		const newZone = t.allDay ? 'UTC' : t.timeZone;
-		const slot = utcToWall(row.originalStartTime ?? row.startTime, oldZone);
+		const from = utcToWall(slot, oldZone);
 		const moved = utcToWall(t.start, newZone);
 		const dayShift = Math.round(
-			(Date.UTC(moved.y, moved.mo - 1, moved.d) - Date.UTC(slot.y, slot.mo - 1, slot.d)) / DAY,
+			(Date.UTC(moved.y, moved.mo - 1, moved.d) - Date.UTC(from.y, from.mo - 1, from.d)) / DAY,
 		);
 		const shift = (instant: string | number) => {
 			const w = utcToWall(instant, oldZone);
@@ -475,11 +571,11 @@ export async function updateSeriesOccurrence(db: WattsDb, row: EventRow, data: U
 			const day = { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate() };
 			return wallToUtc({ ...day, h: moved.h, mi: moved.mi, s: moved.s }, newZone);
 		};
-		const start = iso(shift(series.startTime));
+		const start = iso(shift(target.startTime));
 		// Same rule: deleted dates move with the series. New rule: start clean.
 		const exdates = ruleChanged
 			? []
-			: [...exdateTimes(series.recurrence, oldZone)].map((x) =>
+			: [...exdateTimes(target.recurrence, oldZone)].map((x) =>
 					exdateLine(shift(x), { allDay: t.allDay, timeZone: t.timeZone }),
 				);
 		const [updated] = await db
@@ -489,49 +585,52 @@ export async function updateSeriesOccurrence(db: WattsDb, row: EventRow, data: U
 				endTime: t.dur != null ? iso(ms(start) + t.dur) : null,
 				timeZone: t.timeZone,
 				allDay: t.allDay,
-				recurrence: [rruleLine(newRule ?? series.recurrence)!, ...exdates],
-				updatedAt: iso(now),
+				recurrence: [rruleLine(newRule ?? target.recurrence)!, ...exdates],
+				updatedAt: iso(Date.now()),
 			})
-			.where(eq(EventSeries.id, series.id))
+			.where(eq(EventSeries.id, target.id))
 			.returning();
 		const [template] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
-		const from = Math.min(now, ms(row.originalStartTime ?? row.startTime), ms(t.start));
-		await relayOccurrences(db, updated!, template!, from);
+		await relayOccurrences(db, updated!, template!, Math.min(ms(slot), ms(t.start)));
 	}
 
-	await syncSeriesToGoogle(db, series.id);
+	if (target.id !== series.id) await syncSeriesToGoogle(db, series.id);
+	await syncSeriesToGoogle(db, target.id);
 	const [after] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
 	return { event: after ?? row };
 }
 
 /**
- * "Does not repeat": the edited date becomes a one-off event. Upcoming dates go;
- * past dates stay as one-off events (they hold check-ins).
+ * "Does not repeat" from this date: it becomes a one-off event and the later dates go.
+ * Earlier dates stay in the series, which now ends the day before; from the first
+ * date, the whole series is turned off.
  */
-async function stopRepeating(db: WattsDb, series: SeriesRow, row: EventRow, data: UpdateEventInput) {
-	const rows = await db.select().from(Events).where(eq(Events.seriesId, series.id));
-	const now = Date.now();
-	const others = rows.filter((r) => r.id !== row.id);
-	const past = others.filter((r) => ms(r.startTime) < now);
-	await removeOccurrences(
-		db,
-		others.filter((r) => ms(r.startTime) >= now),
-	);
-	await db
-		.update(Events)
-		.set(detached())
-		.where(inArray(Events.id, [row.id, ...past.map((r) => r.id)]));
-	const { recurrence: _r, ...rest } = data;
-	void _r;
-	await applyEventPatch(db, row.id, rest);
+async function stopRepeatingFrom(
+	db: WattsDb,
+	series: SeriesRow,
+	row: EventRow,
+	data: UpdateEventInput,
+	isFirst: boolean,
+) {
+	const slot = row.originalStartTime ?? row.startTime;
+	const later = await db
+		.select()
+		.from(Events)
+		.where(and(eq(Events.seriesId, series.id), gte(Events.originalStartTime, slot), ne(Events.id, row.id)));
+	await removeOccurrences(db, later);
+	await db.update(Events).set(detached()).where(eq(Events.id, row.id));
+	await applyEventPatch(db, row.id, withoutRecurrence(data));
 
-	await deleteGoogleEvent(series.googleCalendarEventId);
-	await db
-		.update(EventSeries)
-		.set({ active: false, googleCalendarEventId: null, updatedAt: iso(now) })
-		.where(eq(EventSeries.id, series.id));
-
-	for (const p of past) if (p.active) await syncEventToGoogle(db, p.id);
+	if (isFirst) {
+		await deleteGoogleEvent(series.googleCalendarEventId);
+		await db
+			.update(EventSeries)
+			.set({ active: false, googleCalendarEventId: null, updatedAt: iso(Date.now()) })
+			.where(eq(EventSeries.id, series.id));
+	} else {
+		await truncateBefore(db, series, slot);
+		await syncSeriesToGoogle(db, series.id);
+	}
 	return { event: await syncEventToGoogle(db, row.id) };
 }
 

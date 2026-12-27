@@ -71,6 +71,15 @@ export function ruleFor(value: RepeatValue, start: DateParts | null): string | n
 	return start ? presetRule(value.preset, start) : null;
 }
 
+/** Same rule regardless of part order (null = does not repeat). */
+export function sameRule(a: string | null, b: string | null): boolean {
+	const norm = (r: string | null) => {
+		const p = parseRule(r);
+		return p ? buildRule(p) : null;
+	};
+	return norm(a) === norm(b);
+}
+
 const DAY_LETTERS: Record<Weekday, string> = {
 	SU: 'S',
 	MO: 'M',
@@ -440,5 +449,80 @@ function CustomRecurrenceForm({
 				</button>
 			</DialogFooter>
 		</>
+	);
+}
+
+// ─────────────────────────── "Edit repeating event" ───────────────────────────
+
+export type SeriesEditScope = 'this' | 'following';
+
+/** Asked when saving a date of a repeating event: which dates the change applies to. */
+export function EditScopeDialog({
+	open,
+	ruleChanged,
+	isFirst,
+	busy = false,
+	onCancel,
+	onConfirm,
+}: {
+	open: boolean;
+	/** The repeat itself changed: that can only apply from this date on. */
+	ruleChanged: boolean;
+	/** First date: "following" is the whole series. */
+	isFirst: boolean;
+	busy?: boolean;
+	onCancel: () => void;
+	onConfirm: (scope: SeriesEditScope) => void;
+}) {
+	const options: { value: SeriesEditScope; label: string }[] = [
+		...(ruleChanged ? [] : [{ value: 'this' as const, label: 'This date only' }]),
+		{
+			value: 'following',
+			label: isFirst ? 'All dates in the series' : 'This date and following',
+		},
+	];
+	const [scope, setScope] = useState<SeriesEditScope>('this');
+	const current = options.some((o) => o.value === scope) ? scope : options[0]!.value;
+
+	return (
+		<Dialog open={open} onOpenChange={(o) => !o && !busy && onCancel()}>
+			<DialogContent className="sm:max-w-xs">
+				<DialogHeader>
+					<DialogTitle>Edit repeating event</DialogTitle>
+					<DialogDescription>Which dates should this change apply to?</DialogDescription>
+				</DialogHeader>
+				<div className="space-y-3 py-1 text-sm">
+					{options.map((o) => (
+						<label key={o.value} className="flex items-center gap-3">
+							<input
+								type="radio"
+								name="edit-scope"
+								checked={current === o.value}
+								onChange={() => setScope(o.value)}
+							/>
+							{o.label}
+						</label>
+					))}
+				</div>
+				<DialogFooter>
+					<button
+						type="button"
+						disabled={busy}
+						onClick={onCancel}
+						className="rounded-md px-4 py-2 text-sm text-muted-foreground"
+					>
+						Cancel
+					</button>
+					<button
+						type="button"
+						disabled={busy}
+						onClick={() => onConfirm(current)}
+						className="rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+					>
+						{busy ? 'Saving…' : 'OK'}
+					</button>
+				</DialogFooter>
+			</DialogContent>
+		</Dialog>
 	);
 }
