@@ -456,12 +456,13 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 	if (!event) return null;
 
 	let label:
-		| { slug: string; colorId: string | null; googleLabelId: string | null }
+		| { slug: string; titleTag: string | null; colorId: string | null; googleLabelId: string | null }
 		| null = null;
 	if (event.labelId) {
 		const [row] = await db
 			.select({
 				slug: EventLabels.slug,
+				titleTag: EventLabels.titleTag,
 				colorId: EventLabels.colorId,
 				googleLabelId: EventLabels.googleLabelId,
 			})
@@ -472,10 +473,11 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 	}
 
 	try {
-		const { createCalendarClient } = await import('@watts/calendar');
+		const { createCalendarClient, withTitleTag } = await import('@watts/calendar');
 		const client = createCalendarClient();
 		const payload = {
-			summary: event.title,
+			// "[Social] Board Game Night" — the tag is what iCal / Outlook feeds see.
+			summary: withTitleTag(event.title, label?.titleTag),
 			description: event.description,
 			location: event.location,
 			start: event.startTime,
@@ -561,7 +563,7 @@ function googleEnd(g: import('@watts/calendar').GoogleEvent): string | null {
  * are absent. Idempotent — safe to run repeatedly.
  */
 export async function importEventsFromGoogle(db: WattsDb, opts: ImportFromGoogleOptions = {}) {
-	const { createCalendarClient } = await import('@watts/calendar');
+	const { createCalendarClient, splitTitleTag } = await import('@watts/calendar');
 	const client = createCalendarClient();
 	if (!client.enabled) {
 		return { enabled: false as const, results: [] as ImportedEventSummary[] };
@@ -593,19 +595,29 @@ export async function importEventsFromGoogle(db: WattsDb, opts: ImportFromGoogle
 	const adopted = new Set<string>();
 
 	const labels = await db
-		.select({ id: EventLabels.id, slug: EventLabels.slug, googleLabelId: EventLabels.googleLabelId })
+		.select({
+			id: EventLabels.id,
+			slug: EventLabels.slug,
+			titleTag: EventLabels.titleTag,
+			googleLabelId: EventLabels.googleLabelId,
+		})
 		.from(EventLabels);
 	const labelByGoogleId = new Map(
 		labels.filter((l) => l.googleLabelId).map((l) => [l.googleLabelId as string, l.id]),
 	);
 	const labelBySlug = new Map(labels.map((l) => [l.slug, l.id]));
+	// "[Social] Board Game Night" → title "Board Game Night", category Social.
+	const labelByTag = new Map(
+		labels.filter((l) => l.titleTag?.trim()).map((l) => [l.titleTag as string, l.id]),
+	);
 
 	const results: ImportedEventSummary[] = [];
 	const seenSeries = new Set<string>();
 
 	for (const g of googleEvents) {
 		const start = googleStart(g);
-		const title = g.summary?.trim() || '(untitled)';
+		const tagged = splitTitleTag(g.summary?.trim() || '(untitled)', labelByTag.keys());
+		const title = tagged.title;
 		if (g.status === 'cancelled') {
 			results.push({ googleCalendarEventId: g.id, title, start, action: 'skipped', reason: 'cancelled' });
 			continue;
@@ -675,6 +687,7 @@ export async function importEventsFromGoogle(db: WattsDb, opts: ImportFromGoogle
 			(g.eventLabelId && labelByGoogleId.get(g.eventLabelId)) ||
 			(g.extendedProperties?.shared?.wattsLabel &&
 				labelBySlug.get(g.extendedProperties.shared.wattsLabel)) ||
+			(tagged.tag && labelByTag.get(tagged.tag)) ||
 			null;
 		// All-day + uncategorised is almost always a holiday / break / academic-calendar
 		// entry — import it hidden so it doesn't clutter the events feed. Staff can unhide.

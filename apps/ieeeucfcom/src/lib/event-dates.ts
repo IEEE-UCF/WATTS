@@ -6,6 +6,8 @@
 // their date in UTC. Reading them in Eastern lands on the evening before, so their dates
 // are read in UTC (dayZone) and the end is the day after the last day.
 
+import { withTitleTag } from '@watts/calendar/labels';
+
 export interface EventTiming {
 	title?: string;
 	startTime: string;
@@ -137,16 +139,27 @@ function calendarEnd(e: EventTiming) {
 	return e.endTime ?? new Date(new Date(e.startTime).getTime() + 3_600_000).toISOString();
 }
 
+/** The event's category, for calendar exports: "[tag] Title" + an iCal CATEGORIES line. */
+export interface CalendarCategory {
+	name: string;
+	tag: string | null;
+}
+
 /** "Add to Google Calendar" link. */
 export function googleCalendarUrl(
-	e: EventTiming & { title: string; location: string; details?: string },
+	e: EventTiming & {
+		title: string;
+		location: string;
+		details?: string;
+		label?: CalendarCategory | null;
+	},
 ): string {
 	const dates = e.allDay
 		? allDayStamps(e).join('/')
 		: `${utcStamp(e.startTime)}/${utcStamp(calendarEnd(e))}`;
 	const q = new URLSearchParams({
 		action: 'TEMPLATE',
-		text: e.title,
+		text: withTitleTag(e.title, e.label?.tag),
 		dates,
 		location: e.location,
 		details: e.details ?? '',
@@ -170,6 +183,7 @@ export function icsFile(
 		location: string;
 		description: string;
 		url: string;
+		label?: CalendarCategory | null;
 	},
 ): string {
 	const lines = [
@@ -184,7 +198,9 @@ export function icsFile(
 		...(e.allDay
 			? [`DTSTART;VALUE=DATE:${allDayStamps(e)[0]}`, `DTEND;VALUE=DATE:${allDayStamps(e)[1]}`]
 			: [`DTSTART:${utcStamp(e.startTime)}`, `DTEND:${utcStamp(calendarEnd(e))}`]),
-		`SUMMARY:${icsEscape(e.title)}`,
+		`SUMMARY:${icsEscape(withTitleTag(e.title, e.label?.tag))}`,
+		// RFC 5545 category — Outlook and Apple Calendar can filter / colour by it.
+		...(e.label ? [`CATEGORIES:${icsEscape(e.label.name)}`] : []),
 		`LOCATION:${icsEscape(e.location)}`,
 		`DESCRIPTION:${icsEscape(`${e.description}\n\n${e.url}`)}`,
 		`URL:${e.url}`,

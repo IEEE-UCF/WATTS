@@ -141,6 +141,13 @@
       "when": 1793312429398,
       "tag": "0019_merch_product_images",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798330823736,
+      "tag": "0020_event_label_title_tags",
+      "breakpoints": true
     }
   ]
 }

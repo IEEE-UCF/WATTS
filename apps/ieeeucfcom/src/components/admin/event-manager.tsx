@@ -860,6 +860,7 @@ function LabelBar({ labels }: { labels: Label[] }) {
 	const [open, setOpen] = useState(false);
 	const [name, setName] = useState('');
 	const [slug, setSlug] = useState('');
+	const [titleTag, setTitleTag] = useState('');
 	const [colorId, setColorId] = useState('1');
 
 	const invalidate = () => void utils.eventLabel.list.invalidate();
@@ -868,8 +869,25 @@ function LabelBar({ labels }: { labels: Label[] }) {
 			invalidate();
 			setName('');
 			setSlug('');
+			setTitleTag('');
 		},
 	});
+	const update = trpc.eventLabel.update.useMutation({
+		onSuccess: (r) => {
+			invalidate();
+			if (r?.resynced)
+				alert(`Updated the title on ${r.resynced} upcoming event(s) in Google.`);
+		},
+		onError: (err) => alert(err.message),
+	});
+	const editTag = (l: Label) => {
+		const next = prompt(
+			`Calendar title tag for "${l.name}" (shown as "[Tag] Event title" in calendar feeds). Leave blank for none.`,
+			l.titleTag ?? '',
+		);
+		if (next === null || next.trim() === (l.titleTag ?? '')) return;
+		update.mutate({ id: l.id, data: { titleTag: next.trim() || null } });
+	};
 	const setActive = trpc.eventLabel.setActive.useMutation({ onSuccess: invalidate });
 	const pull = trpc.eventLabel.pullFromGoogle.useMutation({
 		onSuccess: (r) => {
@@ -927,6 +945,14 @@ function LabelBar({ labels }: { labels: Label[] }) {
 									style={{ backgroundColor: l.hex ?? '#888' }}
 								/>
 								{l.name}
+								<button
+									type="button"
+									onClick={() => editTag(l)}
+									title="Edit the [tag] added to this category's titles in calendar feeds"
+									className="font-mono text-[10px] text-muted-foreground hover:text-foreground"
+								>
+									{l.titleTag ? `[${l.titleTag}]` : '+tag'}
+								</button>
 								{l.googleLabelId && (
 									<span className="text-[10px] text-green-400">G</span>
 								)}
@@ -946,7 +972,12 @@ function LabelBar({ labels }: { labels: Label[] }) {
 					<form
 						onSubmit={(e) => {
 							e.preventDefault();
-							create.mutate({ name, slug, colorId: colorId as never });
+							create.mutate({
+								name,
+								slug,
+								titleTag: titleTag.trim() || null,
+								colorId: colorId as never,
+							});
 						}}
 						className="flex flex-wrap items-end gap-2 text-xs"
 					>
@@ -963,6 +994,14 @@ function LabelBar({ labels }: { labels: Label[] }) {
 							value={slug}
 							onChange={(e) => setSlug(e.target.value)}
 							className="rounded border border-input bg-card px-2 py-1"
+						/>
+						<input
+							placeholder="[tag] e.g. Social"
+							maxLength={24}
+							value={titleTag}
+							onChange={(e) => setTitleTag(e.target.value)}
+							title="Added to titles in calendar feeds: [Social] Board Game Night"
+							className="w-32 rounded border border-input bg-card px-2 py-1"
 						/>
 						<select
 							value={colorId}
