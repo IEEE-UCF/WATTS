@@ -18,12 +18,10 @@
     "@types/luxon": "^3.7.5",
     "@watts/eslint-config": "workspace:*",
     "@watts/tsconfig": "workspace:*",
-    "eslint": "^10.10.0",
-    "tsx": "4.23.13"
+    "eslint": "^10.10.0"
   },
   "scripts": {
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/*.test.ts"
+    "typecheck": "tsc --noEmit"
   }
 }

@@ -442,9 +442,6 @@ export const Events = pgTable("events", {
 	seriesId: uuid("series_id"),
 	// The date the series rule gave this occurrence (Google's originalStartTime).
 	originalStartTime: timestamp("original_start_time", { withTimezone: true, mode: 'string' }),
-	// Edited on its own ("This date only") → pushed to Google as an exception on its
-	// instance of the recurring event.
-	seriesOverride: boolean("series_override").default(false).notNull(),
 }, (table) => [
 	index("events_idx_committee_id").using("btree", table.committeeId.asc().nullsLast().op("uuid_ops")),
 	index("events_idx_created_at").using("btree", table.createdAt.asc().nullsLast().op("timestamptz_ops")),

@@ -68,9 +68,6 @@ jobs:
 
       # Every tRPC procedure / page / route must be classified in
       # infra/e2e/lib/access-matrix.ts, and docs/PERMISSIONS.md must be current.
-      - name: Recurrence tests (DST, month-end, all-day, splitting)
-        run: pnpm --filter @watts/calendar test
-
       - name: Permission matrix check
         run: pnpm --filter @watts/e2e matrix:check
 

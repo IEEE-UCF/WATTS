@@ -9,15 +9,12 @@ import { uploadEventFlyer } from '@watts/storage/client';
 import { EventAttendeesSheet } from './event-attendees-sheet';
 import { EventCalendar, monthKeyOf } from './event-calendar';
 import {
-	EditScopeDialog,
 	NO_REPEAT,
 	RepeatSelect,
 	datePartsOf,
-	sameRule,
 	repeatValueFor,
 	ruleFor,
 	type RepeatValue,
-	type SeriesEditScope,
 } from './event-recurrence';
 import {
 	EMPTY_FILTERS,
@@ -418,8 +415,6 @@ function EventForm({
 	const create = trpc.event.create.useMutation();
 	const update = trpc.event.update.useMutation();
 	const pending = create.isPending || update.isPending || uploadingFlyer;
-	// Saving a date of a repeating event first asks: this date only, or this date on?
-	const [askScope, setAskScope] = useState(false);
 	const startDate = datePartsOf(form.startTime);
 	const rule = ruleFor(form.repeat, startDate);
 	const error = create.error?.message ?? update.error?.message ?? null;
@@ -428,14 +423,8 @@ function EventForm({
 		setForm((f) => ({ ...f, [key]: value }));
 	}
 
-	function submit(e: React.FormEvent) {
+	async function submit(e: React.FormEvent) {
 		e.preventDefault();
-		if (editing?.series) setAskScope(true);
-		else void save();
-	}
-
-	async function save(scope?: SeriesEditScope) {
-		setAskScope(false);
 		const payload = {
 			title: form.title,
 			location: form.location,
@@ -471,7 +460,7 @@ function EventForm({
 		let eventId: string | undefined;
 		try {
 			if (editing) {
-				await update.mutateAsync({ id: editing.id, data: payload, scope });
+				await update.mutateAsync({ id: editing.id, data: payload });
 				eventId = editing.id;
 			} else {
 				eventId = (await create.mutateAsync(payload))?.event.id;
@@ -600,8 +589,8 @@ function EventForm({
 								/>
 								{editing?.series && (
 									<span className="mt-1 block text-xs text-muted-foreground-dim">
-										Repeats: {editing.series.summary}. When you save, you choose
-										this date only, or this date and the ones after it.
+										Repeats: {editing.series.summary}. Changes apply to this
+										date and every date after it.
 									</span>
 								)}
 							</label>
@@ -895,14 +884,6 @@ function EventForm({
 					</button>
 				</div>
 			</form>
-			<EditScopeDialog
-				open={askScope}
-				ruleChanged={!sameRule(rule, editing?.series?.rule ?? null)}
-				isFirst={editing?.series?.isFirst ?? false}
-				busy={pending}
-				onCancel={() => setAskScope(false)}
-				onConfirm={(scope) => void save(scope)}
-			/>
 		</DialogContent>
 	);
 }

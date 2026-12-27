@@ -309,22 +309,20 @@ export async function createEvent(
 }
 
 /**
- * Edit an event. On a date of a repeating event, `scope` picks "This date only"
- * (default) or "This date and following". Setting `recurrence` on a one-off event
- * makes it repeat from here.
+ * Edit an event. On a date of a repeating event the change applies to it and every
+ * date after it. Setting `recurrence` on a one-off event makes it repeat from here.
  */
 export async function updateEvent(
 	db: WattsDb,
 	id: string,
 	data: UpdateEventInput,
-	opts: { scope?: 'this' | 'following' } = {},
 ) {
 	const [current] = await db.select().from(Events).where(eq(Events.id, id)).limit(1);
 	if (!current) throw new DomainError('NOT_FOUND', 'Event not found');
 
 	if (current.seriesId) {
 		const { updateSeriesOccurrence } = await import('./event-series');
-		return updateSeriesOccurrence(db, current, data, opts.scope ?? 'this');
+		return updateSeriesOccurrence(db, current, data);
 	}
 
 	if (data.recurrence?.length) (await import('./event-series')).validateRecurrence(data.recurrence);

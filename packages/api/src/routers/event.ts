@@ -168,8 +168,6 @@ const eventCreateSchema = z.object({
 });
 
 const eventUpdateSchema = eventCreateSchema.partial();
-/** For a date of a repeating event: "This date only" (default) or "This date and following". */
-const seriesScope = z.enum(['this', 'following']).optional();
 
 export const eventRouter = createTRPCRouter({
 	getAll: publicProcedure.query(async ({ ctx }) => {
@@ -206,10 +204,6 @@ export const eventRouter = createTRPCRouter({
 							/** "Weekly on Tuesday, until May 1, 2027" */
 							summary: s.summary,
 							rule: rruleLine(s.recurrence),
-							/** First date: "This date and following" changes the whole series. */
-							isFirst:
-								!!e.originalStartTime &&
-								new Date(e.originalStartTime).getTime() <= new Date(s.startTime).getTime(),
 						}
 						: null,
 				};
@@ -330,10 +324,10 @@ export const eventRouter = createTRPCRouter({
 		}),
 
 	update: manageEventsSyncsDiscord
-		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema, scope: seriesScope }))
+		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema }))
 		.mutation(async ({ ctx, input }) => {
 			try {
-				const result = await updateEvent(ctx.db, input.id, input.data, { scope: input.scope });
+				const result = await updateEvent(ctx.db, input.id, input.data);
 				eventPagesChanged(ctx);
 				return { success: true, ...result };
 			} catch (error) {
