@@ -24,7 +24,8 @@
     "./short-link-rules": "./src/short-link-rules.ts",
     "./short-links": "./src/short-links.ts",
     "./site-content": "./src/site-content.ts",
-    "./site-media-slots": "./src/site-media-slots.ts"
+    "./site-media-slots": "./src/site-media-slots.ts",
+    "./upcoming-events": "./src/upcoming-events.ts"
   },
   "dependencies": {
     "@watts/calendar": "workspace:*",

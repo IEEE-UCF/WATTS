@@ -36,8 +36,8 @@ From the **repo root**:
      `pnpm db:seed` after setting it.
 3. `pnpm dev:bot` (or `pnpm --filter @watts/bot dev`) — `tsx watch`, reloads on save.
 
-Postgres must be up (`pnpm infra:up`); the bot needs no MinIO. `/events` still
-runs off the public Google-Calendar ICS feed (`CALENDAR_ICAL_URL`), not the DB.
+Postgres must be up (`pnpm infra:up`); the bot needs no MinIO. `/events` reads the
+same database, so seeded or locally created events show up there.
 
 ## Deploying to the VPS (Docker)
 

@@ -1,4 +1,8 @@
 import { EmbedBuilder, TextChannel, Message, time, TimestampStyles } from 'discord.js';
+import { buildEventsEmbed, eventUrl, fetchUpcomingEvents, type UpcomingEvent } from './upcomingEvents.ts';
+
+// The weekly board and the hour-before reminders (EVENTS_AUTOMATION_ENABLED). Both read the
+// website's events from the database, the same list as /events.
 
 interface TrackedReminder {
 	eventId: string;
@@ -96,18 +100,12 @@ export class eventsAutomation {
 	}
 
 	/**
-	 * Build the weekly events embed (reuses logic from /events)
+	 * Build the weekly events embed (the same embed as /events)
 	 */
 	async buildWeeklyEventsEmbed(): Promise<EmbedBuilder> {
-		const events = await this.client.calendar.fetchCalendarEvents();
-		const now = new Date();
-		const oneWeekFromNow = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-		const eventsThisWeek = events.filter((event: any) => {
-			const eventDate = event.start as Date;
-			return eventDate >= now && eventDate <= oneWeekFromNow;
-		});
+		const events = await fetchUpcomingEvents(this.client);
 
-		if (eventsThisWeek.length === 0) {
+		if (events.length === 0) {
 			return this.client.createEmbed()
 				.setTitle('📅  Events This Week')
 				.setDescription('No events scheduled for this week.')
@@ -115,49 +113,7 @@ export class eventsAutomation {
 				.setFooter({ text: `Last updated • ${this.client.config.embed.footer}` });
 		}
 
-		const durationString = (seconds: number): string => {
-			const days = Math.floor(seconds / 86400);
-			const hrs = Math.floor((seconds % 86400) / 3600);
-			const mins = Math.floor((seconds % 3600) / 60);
-			let result = '';
-			if (days > 0) result += `${days}d `;
-			if (hrs > 0) result += `${hrs}h `;
-			if (mins > 0) result += `${mins}m`;
-			return result.trim() || '<1m';
-		};
-
-		const upcomingEvents = eventsThisWeek;
-
-		const embed = new EmbedBuilder()
-			.setTitle('📅  Events This Week')
-			.setColor(this.client.config.embed.color)
-			.setTimestamp()
-			.setFooter({ text: `${this.client.config.embed.footer}` });
-
-		for (const event of upcomingEvents) {
-			const duration = event.end && event.start
-				? Math.floor(((event.end as Date).getTime() - (event.start as Date).getTime()) / 1000)
-				: null;
-
-			const eventDate = time(event.start as Date, TimestampStyles.ShortDateTime);
-			const relativeTime = time(event.start as Date, TimestampStyles.RelativeTime);
-			const location = event.location ? `📍 ${event.location}` : '📍 TBA/Check Announcement';
-			const durationText = duration ? `⏱️ ${durationString(duration)}` : '';
-
-			const fieldValue = [
-				`${eventDate} (${relativeTime})`,
-				location,
-				durationText,
-			].filter(Boolean).join('\n');
-
-			embed.addFields({
-				name: event.summary ?? 'Untitled Event',
-				value: fieldValue,
-				inline: false,
-			});
-		}
-
-		return embed;
+		return buildEventsEmbed(this.client, events).setFooter({ text: `${this.client.config.embed.footer}` });
 	}
 
 	/**
@@ -169,23 +125,24 @@ export class eventsAutomation {
 		}
 
 		try {
-			const events = await this.client.calendar.fetchCalendarEvents();
-			const now = new Date();
+			const now = Date.now();
 			const reminderMinutes = this.client.config.servers.main.eventReminders.reminderMinutes;
 			const reminderTime = reminderMinutes * 60 * 1000; // Convert to milliseconds
 
+			// Once an event has started, its reminder has done its job: delete it.
+			for (const [eventId, reminder] of this.activeReminders) {
+				if (reminder.eventStartTime <= now) await this.deleteReminder(eventId);
+			}
+
+			const events = await fetchUpcomingEvents(this.client, reminderTime);
 			for (const event of events) {
-				const eventStart = event.start as Date;
-				const timeDiff = eventStart.getTime() - now.getTime();
+				// All-day events (stored as UTC midnights) have no start time worth a reminder.
+				if (event.allDay) continue;
+				const eventStart = Date.parse(event.startTime);
+				const timeDiff = eventStart - now;
 
-				// Create unique ID for this event occurrence
-				const eventId = `${event.uid ?? event.summary}_${eventStart.getTime()}`;
-
-				// Check if event has passed - delete reminder if exists
-				if (timeDiff < 0 && this.activeReminders.has(eventId)) {
-					await this.deleteReminder(eventId);
-					continue;
-				}
+				// One reminder per event occurrence; a moved event gets a new one.
+				const eventId = `${event.id}_${eventStart}`;
 
 				// Check if event is within reminder window, +/- 10 minutes
 				const isInReminderWindow = timeDiff <= reminderTime && timeDiff > reminderTime - (5 * 60 * 1000);
@@ -201,7 +158,7 @@ export class eventsAutomation {
 	/**
 	 * Send a reminder for an upcoming event
 	 */
-	async sendReminder(event: any, eventId: string) {
+	async sendReminder(event: UpcomingEvent, eventId: string) {
 		try {
 			const channelId = this.client.config.servers.main.channels.reminders;
 			if (!channelId) return;
@@ -217,10 +174,11 @@ export class eventsAutomation {
 
 			const embed = this.client.createEmbed()
 				.setTitle(`⏰  Event Starting in ${reminderHours} hour!`)
-				.setDescription(`**${event.summary ?? 'Untitled Event'}** is starting soon!`)
+				.setURL(eventUrl(this.client, event))
+				.setDescription(`**${event.title.trim() ? event.title : 'Untitled Event'}** is starting soon!`)
 				.addFields(
-					{ name: '📅  Start Time', value: time(event.start as Date, TimestampStyles.LongDateTime), inline: true },
-					{ name: '📍 Location', value: event.location ?? 'Check Announcement', inline: true },
+					{ name: '📅  Start Time', value: time(new Date(event.startTime), TimestampStyles.LongDateTime), inline: true },
+					{ name: '📍 Location', value: event.location.trim() ? event.location.trim() : 'Check Announcement', inline: true },
 				)
 				.setColor('#FF6B6B'); // Red/orange for urgency - not IEEE hex code? lmao
 
@@ -231,10 +189,10 @@ export class eventsAutomation {
 			this.activeReminders.set(eventId, {
 				eventId,
 				messageId: message.id,
-				eventStartTime: (event.start as Date).getTime(),
+				eventStartTime: Date.parse(event.startTime),
 			});
 
-			this.client.logger.success(`Sent reminder for: ${event.summary}`);
+			this.client.logger.success(`Sent reminder for: ${event.title}`);
 		} catch (error) {
 			this.client.logger.fail(`Error sending reminder: ${error}`);
 		}
