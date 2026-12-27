@@ -138,9 +138,6 @@ jobs:
       - name: Event reminder planning checks
         run: pnpm --filter @watts/bot check:notifications
 
-      - name: Repeating event checks (rules + series lifecycle)
-        run: pnpm --filter @watts/bot check:recurrence
-
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 20

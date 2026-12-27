@@ -38,9 +38,6 @@ importers:
       '@watts/bot-signals':
         specifier: workspace:*
         version: link:../../packages/bot-signals
-      '@watts/calendar':
-        specifier: workspace:*
-        version: link:../../packages/calendar
       '@watts/config':
         specifier: workspace:*
         version: link:../../packages/config
