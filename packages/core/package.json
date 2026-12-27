@@ -12,6 +12,7 @@
     "./event-notifications": "./src/event-notifications.ts",
     "./event-page": "./src/event-page.ts",
     "./event-path": "./src/event-path.ts",
+    "./event-series": "./src/event-series.ts",
     "./events": "./src/events.ts",
     "./meetings": "./src/meetings.ts",
     "./merch": "./src/merch.ts",
@@ -30,7 +31,8 @@
     "@watts/calendar": "workspace:*",
     "@watts/db": "workspace:*",
     "@watts/permissions": "workspace:*",
-    "drizzle-orm": "0.45.2"
+    "drizzle-orm": "0.45.2",
+    "rrule": "^2.8.1"
   },
   "devDependencies": {
     "@watts/eslint-config": "workspace:*",

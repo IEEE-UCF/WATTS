@@ -22,3 +22,4 @@ export {
 	type GoogleEvent,
 	type NativeCalendarLabel,
 } from './client';
+export * from './recurrence';

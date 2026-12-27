@@ -1,16 +1,18 @@
 // Read models for the public event page (/events/[number]/[slug]) and the event lists
 // on committee pages. Everything here is public: hidden or deleted events are never
 // returned, photos must be approved + public, and attendance is a count only.
-import { and, asc, count, desc, eq, gte, inArray, isNotNull, lt, ne, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { WattsDb } from '@watts/db';
 import {
 	Committees,
 	EventAttendees,
 	EventLabels,
 	EventPhotos,
+	EventSeries,
 	Events,
 	RoomReservations,
 } from '@watts/db/schema';
+import { describeSeries } from './event-series';
 import { findRedirect } from './redirects';
 
 /** A row in an event list: enough for a card or a dated row, plus its page address. */
@@ -51,6 +53,8 @@ export interface PublicEventPage extends EventSummary {
 	photos: PublicEventPhoto[];
 	/** Up to 3 upcoming events: this committee's first, then the rest of the calendar. */
 	more: EventSummary[];
+	/** "Weekly on Tuesday" when this is one occurrence of a repeating event. */
+	repeats: string | null;
 }
 
 const visible = and(eq(Events.active, true), eq(Events.hidden, false));
@@ -167,6 +171,7 @@ export async function getPublicEventPage(
 			committeeTitle: Committees.title,
 			committeeSlug: Committees.slug,
 			committeePublished: Committees.published,
+			seriesId: Events.seriesId,
 		})
 		.from(Events)
 		.leftJoin(EventLabels, eq(EventLabels.id, Events.labelId))
@@ -211,7 +216,15 @@ export async function getPublicEventPage(
 		.select({ ...summaryColumns, committeeId: Events.committeeId })
 		.from(Events)
 		.leftJoin(EventLabels, eq(EventLabels.id, Events.labelId))
-		.where(and(visible, ne(Events.id, row.id), gte(Events.startTime, nowIso)))
+		.where(
+			and(
+				visible,
+				ne(Events.id, row.id),
+				gte(Events.startTime, nowIso),
+				// Not just the next few dates of this same repeating event.
+				row.seriesId ? or(isNull(Events.seriesId), ne(Events.seriesId, row.seriesId)) : undefined,
+			),
+		)
 		.orderBy(
 			row.committeeId
 				? sql`case when ${Events.committeeId} = ${row.committeeId} then 0 else 1 end`
@@ -221,6 +234,9 @@ export async function getPublicEventPage(
 		.limit(3);
 
 	const counts = isPast ? await attendanceCounts(db, [row.id]) : new Map<string, number>();
+	const [series] = row.seriesId
+		? await db.select().from(EventSeries).where(eq(EventSeries.id, row.seriesId)).limit(1)
+		: [];
 	const roomName = room?.room?.trim() || null;
 
 	return {
@@ -235,6 +251,7 @@ export async function getPublicEventPage(
 		isPast,
 		photos,
 		more: upcomingOthers.map((r) => toSummary(r, new Map(), now)),
+		repeats: series?.active ? describeSeries(series) : null,
 	};
 }
 

@@ -10,6 +10,7 @@ import { eventFlyerKey, newPhotoKeys, sanitizeFilename } from '@watts/storage/ke
 import {
 	listActiveEvents,
 	listAllEvents,
+	nextOccurrenceOnly,
 	getEventById,
 	getEventBySlug,
 	createEvent,
@@ -26,6 +27,8 @@ import {
 	getEventActivity,
 } from '@watts/core/events';
 import { listLabels } from '@watts/core/event-labels';
+import { extendRecurringSeries, listSeries } from '@watts/core/event-series';
+import { rruleLine } from '@watts/calendar/recurrence';
 import {
 	getEventReview,
 	OFFICER_REMINDER_MINUTES_MAX,
@@ -153,6 +156,8 @@ const eventCreateSchema = z.object({
 	roomReservationRoom: z.string().max(255).optional(),
 	roomReservationNumber: z.string().max(64).optional(),
 	pingCreatorOnUpdate: z.boolean().optional(),
+	/** Google-style recurrence lines, e.g. ["RRULE:FREQ=WEEKLY;BYDAY=TU"]. null (on update) = stop repeating. */
+	recurrence: z.array(z.string().min(1).max(1000)).min(1).max(50).nullish(),
 	notificationSettings: z
 		.object({
 			officerReminder: z.boolean().optional(),
@@ -164,12 +169,14 @@ const eventCreateSchema = z.object({
 });
 
 const eventUpdateSchema = eventCreateSchema.partial();
+/** Google's choices for an occurrence of a repeating event. Ignored for one-off events. */
+const seriesScope = z.enum(['this', 'following', 'all']).optional();
 
 export const eventRouter = createTRPCRouter({
 	getAll: publicProcedure.query(async ({ ctx }) => {
 		try {
 			const [events, labels] = await Promise.all([listActiveEvents(ctx.db), listLabels(ctx.db)]);
-			return withLabels(events, labels);
+			return withLabels(nextOccurrenceOnly(events), labels);
 		} catch (error) {
 			mapDomainError(error);
 		}
@@ -178,17 +185,37 @@ export const eventRouter = createTRPCRouter({
 	/** Staff grid: every event including inactive/soft-deleted ones. */
 	getAllForAdmin: manageEvents.query(async ({ ctx }) => {
 		try {
-			const [events, labels, activity] = await Promise.all([
+			// Top up repeating events that are running low (a no-op most of the time).
+			await extendRecurringSeries(ctx.db);
+			const [events, labels, activity, series] = await Promise.all([
 				listAllEvents(ctx.db),
 				listLabels(ctx.db),
 				getEventActivity(ctx.db),
+				listSeries(ctx.db),
 			]);
+			const seriesById = new Map(series.map((s) => [s.id, s]));
 			// Check-in + photo counts for the Past tab's wrap-up column.
 			const none = { attendeeCount: 0, photoCount: 0, publicPhotoCount: 0 };
-			return (await withLabels(events, labels)).map((e) => ({
-				...e,
-				...(activity.get(e.id) ?? none),
-			}));
+			return (await withLabels(events, labels)).map((e) => {
+				const s = e.seriesId ? seriesById.get(e.seriesId) : undefined;
+				return {
+					...e,
+					...(activity.get(e.id) ?? none),
+					series: s
+						? {
+							id: s.id,
+							/** "Weekly on Tuesday, until May 1, 2027" */
+							summary: s.summary,
+							rule: rruleLine(s.recurrence),
+							startTimeRaw: s.startTime,
+							/** First occurrence: "This and following" means "All events" here. */
+							isFirst:
+									!!e.originalStartTime &&
+									new Date(e.originalStartTime).getTime() <= new Date(s.startTime).getTime(),
+						}
+						: null,
+				};
+			});
 		} catch (error) {
 			mapDomainError(error);
 		}
@@ -305,10 +332,10 @@ export const eventRouter = createTRPCRouter({
 		}),
 
 	update: manageEventsSyncsDiscord
-		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema }))
+		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema, scope: seriesScope }))
 		.mutation(async ({ ctx, input }) => {
 			try {
-				const result = await updateEvent(ctx.db, input.id, input.data);
+				const result = await updateEvent(ctx.db, input.id, input.data, { scope: input.scope });
 				eventPagesChanged(ctx);
 				return { success: true, ...result };
 			} catch (error) {
@@ -317,10 +344,10 @@ export const eventRouter = createTRPCRouter({
 		}),
 
 	delete: manageEventsSyncsDiscord
-		.input(z.object({ id: z.string().uuid() }))
+		.input(z.object({ id: z.string().uuid(), scope: seriesScope }))
 		.mutation(async ({ ctx, input }) => {
 			try {
-				await deleteEvent(ctx.db, input.id);
+				await deleteEvent(ctx.db, input.id, { scope: input.scope });
 				eventPagesChanged(ctx);
 				return { success: true };
 			} catch (error) {

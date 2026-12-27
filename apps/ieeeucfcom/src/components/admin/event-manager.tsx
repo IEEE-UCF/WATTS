@@ -9,6 +9,17 @@ import { uploadEventFlyer } from '@watts/storage/client';
 import { EventAttendeesSheet } from './event-attendees-sheet';
 import { EventCalendar, monthKeyOf } from './event-calendar';
 import {
+	NO_REPEAT,
+	RepeatSelect,
+	SeriesScopeDialog,
+	datePartsOf,
+	repeatValueFor,
+	ruleFor,
+	sameRule,
+	type RepeatValue,
+	type SeriesScope,
+} from './event-recurrence';
+import {
 	EMPTY_FILTERS,
 	EventFilterBar,
 	hasActiveFilters,
@@ -311,6 +322,8 @@ interface FormState {
 	officerReminderMinutes: number;
 	wrapUp: boolean;
 	wrapUpDelayHours: number;
+	/** Google-style repeat: preset or custom RRULE. */
+	repeat: RepeatValue;
 }
 
 /** Defaults mirror @watts/core/event-notifications (not imported: it's server code). */
@@ -346,11 +359,13 @@ function emptyForm(day?: string): FormState {
 		officerReminderMinutes: OFFICER_REMINDER_DEFAULT_MINUTES,
 		wrapUp: true,
 		wrapUpDelayHours: WRAP_UP_DEFAULT_DELAY_HOURS,
+		repeat: NO_REPEAT,
 	};
 }
 
 function fromEvent(ev: AdminEvent): FormState {
 	return {
+		repeat: repeatValueFor(ev.series?.rule, datePartsOf(toLocalInput(ev.startTimeRaw))),
 		title: ev.title,
 		location: ev.location,
 		description: ev.description,
@@ -403,14 +418,27 @@ function EventForm({
 	const create = trpc.event.create.useMutation();
 	const update = trpc.event.update.useMutation();
 	const pending = create.isPending || update.isPending || uploadingFlyer;
+	// Saving an occurrence of a repeating event asks Google's question first.
+	const [askScope, setAskScope] = useState<{ ruleChanged: boolean } | null>(null);
+	const startDate = datePartsOf(form.startTime);
+	const rule = ruleFor(form.repeat, startDate);
 	const error = create.error?.message ?? update.error?.message ?? null;
 
 	function set<K extends keyof FormState>(key: K, value: FormState[K]) {
 		setForm((f) => ({ ...f, [key]: value }));
 	}
 
-	async function submit(e: React.FormEvent) {
+	function submit(e: React.FormEvent) {
 		e.preventDefault();
+		if (editing?.series) {
+			setAskScope({ ruleChanged: !sameRule(rule, editing.series.rule) });
+			return;
+		}
+		void save();
+	}
+
+	async function save(scope?: SeriesScope) {
+		setAskScope(null);
 		const payload = {
 			title: form.title,
 			location: form.location,
@@ -440,11 +468,13 @@ function EventForm({
 				wrapUp: form.wrapUp,
 				wrapUpDelayHours: form.wrapUpDelayHours,
 			},
+			// One-off → repeating sends the rule; on a series, null means "stop repeating".
+			recurrence: rule ? [rule] : editing?.series ? null : undefined,
 		};
 		let eventId: string | undefined;
 		try {
 			if (editing) {
-				await update.mutateAsync({ id: editing.id, data: payload });
+				await update.mutateAsync({ id: editing.id, data: payload, scope });
 				eventId = editing.id;
 			} else {
 				eventId = (await create.mutateAsync(payload))?.event.id;
@@ -558,6 +588,26 @@ function EventForm({
 									onChange={(e) => set('endTime', e.target.value)}
 									className={field}
 								/>
+							</label>
+							<label className="block sm:col-span-2">
+								<span className="mb-1 block text-xs text-muted-foreground">
+									Repeat
+								</span>
+								<RepeatSelect
+									value={form.repeat}
+									onChange={(v) => set('repeat', v)}
+									start={startDate}
+									allDay={form.allDay}
+									timeZone={form.timeZone}
+									className={field}
+								/>
+								{editing?.series && (
+									<span className="mt-1 block text-xs text-muted-foreground-dim">
+										One date of a repeating event ({editing.series.summary}).
+										Saving asks whether to change just this date, this and
+										following dates, or all of them, like Google Calendar.
+									</span>
+								)}
 							</label>
 							<label className="block">
 								<span className="mb-1 block text-xs text-muted-foreground">
@@ -849,6 +899,15 @@ function EventForm({
 					</button>
 				</div>
 			</form>
+			<SeriesScopeDialog
+				open={askScope !== null}
+				kind="edit"
+				allowThis={!askScope?.ruleChanged}
+				isFirst={editing?.series?.isFirst ?? false}
+				busy={pending}
+				onCancel={() => setAskScope(null)}
+				onConfirm={(scope) => void save(scope)}
+			/>
 		</DialogContent>
 	);
 }
@@ -1061,13 +1120,21 @@ export function EventManager({
 	const importGoogle = trpc.event.importFromGoogle.useMutation();
 	const deleteBusy = del.isPending || hardDel.isPending;
 
-	async function confirmDelete() {
+	async function confirmDelete(scope?: SeriesScope) {
 		if (!pendingDelete) return;
 		const { ev, mode } = pendingDelete;
 		try {
 			if (mode === 'archive') {
-				await del.mutateAsync({ id: ev.id });
-				setBanner({ kind: 'ok', text: `Archived “${ev.title}”.` });
+				await del.mutateAsync({ id: ev.id, scope });
+				setBanner({
+					kind: 'ok',
+					text:
+						scope === 'all'
+							? `Deleted every date of “${ev.title}”.`
+							: scope === 'following'
+								? `Deleted “${ev.title}” from ${ev.startTime} on.`
+								: `Archived “${ev.title}”.`,
+				});
 			} else {
 				await hardDel.mutateAsync({ id: ev.id });
 				setBanner({ kind: 'ok', text: `Permanently deleted “${ev.title}”.` });
@@ -1562,6 +1629,15 @@ export function EventManager({
 											>
 												{ev.title}
 											</a>
+											{ev.series && (
+												<span
+													title={ev.series.summary ?? 'Repeating event'}
+													aria-label={`Repeats: ${ev.series.summary ?? 'yes'}`}
+													className="ml-2 text-xs text-muted-foreground"
+												>
+													↻
+												</span>
+											)}
 											{!ev.active && (
 												<span className="ml-2 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground uppercase">
 													archived
@@ -1831,7 +1907,16 @@ export function EventManager({
 
 			<EventAttendeesSheet eventId={attendeesFor} onClose={() => setAttendeesFor(null)} />
 
-			{pendingDelete && (
+			{/* One date of a repeating event: Google's "Delete recurring event" choice. */}
+			<SeriesScopeDialog
+				open={pendingDelete?.mode === 'archive' && Boolean(pendingDelete.ev.series)}
+				kind="delete"
+				isFirst={pendingDelete?.ev.series?.isFirst ?? false}
+				busy={deleteBusy}
+				onCancel={() => setPendingDelete(null)}
+				onConfirm={(scope) => void confirmDelete(scope)}
+			/>
+			{pendingDelete && !(pendingDelete.mode === 'archive' && pendingDelete.ev.series) && (
 				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
 					<div className="w-full max-w-md rounded-lg border border-input bg-card p-6">
 						{pendingDelete.mode === 'archive' ? (
@@ -1858,7 +1943,7 @@ export function EventManager({
 									<button
 										type="button"
 										disabled={deleteBusy}
-										onClick={confirmDelete}
+										onClick={() => void confirmDelete()}
 										className="rounded-md bg-red-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
 									>
 										{deleteBusy ? 'Archiving…' : 'Archive event'}
@@ -1907,7 +1992,7 @@ export function EventManager({
 											deleteBusy ||
 											purgeText.trim() !== pendingDelete.ev.title.trim()
 										}
-										onClick={confirmDelete}
+										onClick={() => void confirmDelete()}
 										className="rounded-md bg-red-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40"
 									>
 										{deleteBusy ? 'Deleting…' : 'Permanently delete'}

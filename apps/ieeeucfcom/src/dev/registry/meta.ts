@@ -425,10 +425,15 @@ export const entriesMeta: EntryMeta[] = [
 			{ name: 'state', type: 'select', options: ['upcoming', 'past'], default: 'upcoming' },
 			{ name: 'rsvp', label: 'Has RSVP link', type: 'boolean', default: true },
 			{ name: 'dues', label: 'Dues required', type: 'boolean', default: false },
+			{ name: 'repeats', label: 'Repeating event', type: 'boolean', default: false },
 		],
 		variants: [
 			{ name: 'Upcoming', props: { state: 'upcoming', rsvp: true, dues: false } },
 			{ name: 'Upcoming, dues only', props: { state: 'upcoming', rsvp: true, dues: true } },
+			{
+				name: 'Upcoming, repeating',
+				props: { state: 'upcoming', rsvp: true, repeats: true },
+			},
 			{ name: 'Past, with photos', props: { state: 'past' } },
 		],
 	},
@@ -465,6 +470,29 @@ export const entriesMeta: EntryMeta[] = [
 		status: 'legacy',
 		source: '@/components/admin/resume-dashboard',
 		notes: 'Needs review_resumes + résumé data. Table structure now shared (dashboard consolidation pass).',
+	},
+	{
+		slug: 'admin/event-recurrence',
+		name: 'RepeatSelect / SeriesScopeDialog',
+		group: 'admin',
+		status: 'ok',
+		source: '@/components/admin/event-recurrence',
+		notes: 'Repeat controls from the admin event form, laid out like Google Calendar: the date-aware "Does not repeat" dropdown, its Custom recurrence dialog, and the Edit / Delete recurring event choice. The RRULE it would save is shown underneath.',
+		controls: [
+			{ name: 'start', label: 'Start date', type: 'text', default: '2026-10-27' },
+			{
+				name: 'scope',
+				label: 'Scope dialog',
+				type: 'select',
+				options: ['none', 'edit', 'edit (rule changed)', 'delete', 'delete (first date)'],
+				default: 'none',
+			},
+		],
+		variants: [
+			{ name: 'Repeat dropdown', props: { start: '2026-10-27', scope: 'none' } },
+			{ name: 'Edit recurring event', props: { start: '2026-10-27', scope: 'edit' } },
+			{ name: 'Delete recurring event', props: { start: '2026-10-27', scope: 'delete' } },
+		],
 	},
 	{
 		slug: 'admin/toggle-pill',

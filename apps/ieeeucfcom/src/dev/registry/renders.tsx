@@ -4,7 +4,7 @@
  * Kept in sync with meta.ts by hand. This module is 'use client' — it must only
  * be imported by client components (the entry view), never by a server module. */
 
-import type { ComponentType } from 'react';
+import { useState, type ComponentType } from 'react';
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@watts/ui/accordion';
 import { Button } from '@watts/ui/button';
@@ -69,6 +69,14 @@ import AboutIEEE from '@/components/pg/aboutieee';
 import AboutHeader from '@/components/pg/aboutheader';
 import { TogglePill } from '@/components/ui/toggle-pill';
 import { EventManager } from '@/components/admin/event-manager';
+import {
+	NO_REPEAT,
+	RepeatSelect,
+	SeriesScopeDialog,
+	datePartsOf,
+	ruleFor,
+	type RepeatValue,
+} from '@/components/admin/event-recurrence';
 import { SiteContentManager } from '@/components/admin/site-content/site-content-manager';
 import { ContentPageView } from '@/components/pg/content-page';
 import { MembersManager } from '@/components/admin/members-manager';
@@ -491,12 +499,16 @@ export const renders: Record<string, Render> = {
 					more: [4, 8, 11].map((d, i) =>
 						sampleEvent(`m${i}`, d, `Sample event ${i + 1}`),
 					),
+					repeats: p.repeats ? 'Weekly on Tuesday' : null,
 				}}
 			/>
 		);
 	},
 	'admin/members-manager': () => <MembersManager />,
 	'admin/resume-dashboard': () => <ResumeDashboard />,
+	'admin/event-recurrence': (p) => (
+		<RecurrenceDemo start={String(p.start ?? '2026-10-27')} scope={String(p.scope ?? 'none')} />
+	),
 	'admin/toggle-pill': (p) => (
 		<TogglePill selected={Boolean(p.selected)} tone={p.tone as never} size={p.size as never}>
 			{(p.children as string) || 'Toggle'}
@@ -618,3 +630,35 @@ export const renders: Record<string, Render> = {
 		<ThemePlayground pageName={(p.pageName as string) || 'Component gallery'} />
 	),
 };
+
+/** Gallery wrapper: the repeat dropdown with live state, plus the scope dialog on demand. */
+function RecurrenceDemo({ start, scope }: { start: string; scope: string }) {
+	const [value, setValue] = useState<RepeatValue>(NO_REPEAT);
+	const [picked, setPicked] = useState<string | null>(null);
+	const date = datePartsOf(start);
+	return (
+		<div className="max-w-md space-y-3 text-sm">
+			<RepeatSelect
+				value={value}
+				onChange={setValue}
+				start={date}
+				allDay={false}
+				timeZone="America/New_York"
+				className="w-full rounded-md border border-input bg-card px-3 py-2 text-sm text-foreground"
+			/>
+			<p className="font-mono text-xs text-muted-foreground">
+				{ruleFor(value, date) ?? '(does not repeat)'}
+			</p>
+			{picked && <p className="text-xs text-muted-foreground">Chose: {picked}</p>}
+			<SeriesScopeDialog
+				key={scope}
+				open={scope !== 'none' && picked === null}
+				kind={scope.startsWith('delete') ? 'delete' : 'edit'}
+				allowThis={scope !== 'edit (rule changed)'}
+				isFirst={scope === 'delete (first date)'}
+				onCancel={() => setPicked('cancel')}
+				onConfirm={(s) => setPicked(s)}
+			/>
+		</div>
+	);
+}

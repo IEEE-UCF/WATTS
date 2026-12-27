@@ -12,6 +12,11 @@
 //   wants one, linked id missing on Discord   → recreate
 //   no longer wants one but has a linked id   → delete, clear the id
 //
+// Repeating events: only the NEXT occurrence of a series has a Discord event at a
+// time (a weekly meeting would otherwise fill the guild's 100-event cap). When it
+// ends, the following pass moves the Discord event on to the next date. Each pass
+// also tops up series running low on future occurrences (extendRecurringSeries).
+//
 // The bot's role needs the "Manage Events" permission in that guild. Enable with
 // DISCORD_EVENT_SYNC_ENABLED=true.
 
@@ -26,6 +31,7 @@ import {
 } from 'discord.js';
 import { eq, isNotNull, or } from 'drizzle-orm';
 import { Events, RoomReservations, Users } from '@watts/db/schema';
+import { extendRecurringSeries } from '@watts/core/event-series';
 
 const NAME_MAX = 100;
 const DESC_MAX = 1000;
@@ -174,6 +180,14 @@ export class DiscordEventSync {
 			// Trigger the Live Room Dashboard updates
 			await this.updateRoomDashboard(guild, db, reservations);
 
+			// Keep a year of occurrences for repeating events (usually a no-op).
+			try {
+				const added = await extendRecurringSeries(db);
+				if (added > 0) this.client.logger.log(`Repeating events: created ${added} more occurrence(s).`);
+			} catch (err) {
+				this.client.logger.error('Repeating events: extend failed', err);
+			}
+
 			// Rows that either want a Discord event or currently have one linked.
 			const rows: (typeof Events.$inferSelect)[] = await db
 				.select()
@@ -183,8 +197,21 @@ export class DiscordEventSync {
 			const scheduled = await guild.scheduledEvents.fetch();
 			const now = Date.now();
 
+			// The one occurrence per repeating series that gets a Discord event: the
+			// soonest one that hasn't ended yet.
+			const nextOfSeries = new Map<string, string>();
+			for (const r of [...rows].sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))) {
+				if (!r.seriesId || !r.isGlobal || !r.active || r.hidden) continue;
+				if (nextOfSeries.has(r.seriesId) || this.desired(r).endMs <= now) continue;
+				nextOfSeries.set(r.seriesId, r.id);
+			}
+
 			for (const row of rows) {
-				const wants = row.isGlobal && row.active && !row.hidden;
+				const wants =
+					row.isGlobal &&
+					row.active &&
+					!row.hidden &&
+					(!row.seriesId || nextOfSeries.get(row.seriesId) === row.id);
 				const linked = row.discordScheduledEventId
 					? scheduled.get(row.discordScheduledEventId) ?? null
 					: null;

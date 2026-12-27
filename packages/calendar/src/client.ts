@@ -38,7 +38,16 @@ export interface CalendarEventInput {
 	/** Native Google Calendar event-label id (UUID) or null — the real colour driver here. */
 	googleLabelId?: string | null;
 	/** Our `events.id` — the durable link, written to extendedProperties.private. */
-	wattsEventId: string;
+	wattsEventId?: string;
+	/** Our `event_series.id`, on a recurring master. */
+	wattsSeriesId?: string;
+	/**
+	 * Google `recurrence` lines (RRULE / EXDATE) — makes this a recurring master.
+	 * Leave undefined on instance / single-event writes.
+	 */
+	recurrence?: string[];
+	/** 'confirmed' re-instates a cancelled recurring instance. */
+	status?: 'confirmed' | 'cancelled';
 	/** Label slug — written to extendedProperties.shared for Google-side filtering. */
 	wattsLabel?: string | null;
 }
@@ -55,6 +64,10 @@ export interface GoogleEvent {
 	updated?: string;
 	/** Set on an instance expanded from a recurring series. */
 	recurringEventId?: string;
+	/** On an instance: the slot the rule gave it (differs from `start` if moved). */
+	originalStartTime?: { date?: string; dateTime?: string; timeZone?: string };
+	/** On a recurring master: RRULE / EXDATE lines. */
+	recurrence?: string[];
 	start?: { date?: string; dateTime?: string; timeZone?: string };
 	end?: { date?: string; dateTime?: string; timeZone?: string };
 	extendedProperties?: { private?: Record<string, string>; shared?: Record<string, string> };
@@ -82,7 +95,17 @@ export interface CalendarClient {
 	createEvent(input: CalendarEventInput): Promise<CalendarWriteResult>;
 	updateEvent(googleEventId: string, input: CalendarEventInput): Promise<CalendarWriteResult>;
 	deleteEvent(googleEventId: string): Promise<CalendarDeleteResult>;
+	/**
+	 * PATCH one instance of a recurring event (Google stores it as an exception).
+	 * Unlike updateEvent it never recreates: null when the instance is gone.
+	 */
+	patchInstance(instanceId: string, input: CalendarEventInput): Promise<CalendarWriteResult | null>;
 	getEvent(googleEventId: string): Promise<GoogleEvent | null>;
+	/**
+	 * The instance of recurring master `masterId` whose original slot is
+	 * `originalStartIso` (cancelled ones included), or null.
+	 */
+	findInstance(masterId: string, originalStartIso: string, allDay: boolean): Promise<GoogleEvent | null>;
 	listEvents(opts?: { timeMinIso?: string; maxResults?: number }): Promise<GoogleEvent[]>;
 	/** The native event labels configured on the calendar. Empty if none / no creds. */
 	listNativeLabels(): Promise<NativeCalendarLabel[]>;
@@ -98,10 +121,15 @@ function buildBody(input: CalendarEventInput): Record<string, unknown> {
 		description: input.description ?? '',
 		location: input.location ?? '',
 		extendedProperties: {
-			private: { wattsEventId: input.wattsEventId },
+			private: {
+				...(input.wattsEventId ? { wattsEventId: input.wattsEventId } : {}),
+				...(input.wattsSeriesId ? { wattsSeriesId: input.wattsSeriesId } : {}),
+			},
 			shared: input.wattsLabel ? { wattsLabel: input.wattsLabel } : {},
 		},
 	};
+	if (input.recurrence) body.recurrence = input.recurrence;
+	if (input.status) body.status = input.status;
 
 	if (input.allDay) {
 		const startDate = dateOnly(input.start);
@@ -133,7 +161,13 @@ const NOOP_CLIENT: CalendarClient = {
 	async deleteEvent() {
 		return { status: 'skipped' };
 	},
+	async patchInstance() {
+		return { status: 'skipped' };
+	},
 	async getEvent() {
+		return null;
+	},
+	async findInstance() {
 		return null;
 	},
 	async listEvents() {
@@ -211,6 +245,15 @@ export function createCalendarClient(): CalendarClient {
 			return { status: 'synced', googleCalendarEventId: updated.id, htmlLink: updated.htmlLink };
 		},
 
+		async patchInstance(instanceId, input) {
+			const updated = await request<GoogleEvent>(
+				withLabelVersion(`${calPath}/events/${encodeURIComponent(instanceId)}`),
+				{ method: 'PATCH', body: JSON.stringify(buildBody(input)) },
+			);
+			if (!updated?.id) return null;
+			return { status: 'synced', googleCalendarEventId: updated.id, htmlLink: updated.htmlLink };
+		},
+
 		async deleteEvent(googleEventId) {
 			await request(`${calPath}/events/${encodeURIComponent(googleEventId)}`, { method: 'DELETE' });
 			return { status: 'deleted' };
@@ -220,6 +263,38 @@ export function createCalendarClient(): CalendarClient {
 			return request<GoogleEvent>(
 				withLabelVersion(`${calPath}/events/${encodeURIComponent(googleEventId)}`),
 				{ method: 'GET' },
+			);
+		},
+
+		async findInstance(masterId, originalStartIso, allDay) {
+			// Google's instance id is "<masterId>_<slot>" — try it directly first.
+			const t = new Date(originalStartIso);
+			const iso = t.toISOString();
+			const slot = allDay
+				? iso.slice(0, 10).replace(/-/g, '')
+				: iso.replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+			const direct = await this.getEvent(`${masterId}_${slot}`);
+			if (direct?.id) return direct;
+
+			// Fall back to scanning a day either side of the slot.
+			const params = new URLSearchParams({
+				showDeleted: 'true',
+				timeMin: new Date(t.getTime() - 86_400_000).toISOString(),
+				timeMax: new Date(t.getTime() + 2 * 86_400_000).toISOString(),
+				maxResults: '50',
+				eventLabelVersion: '1',
+			});
+			const page = await request<{ items?: GoogleEvent[] }>(
+				`${calPath}/events/${encodeURIComponent(masterId)}/instances?${params.toString()}`,
+				{ method: 'GET' },
+			);
+			const want = allDay ? iso.slice(0, 10) : t.getTime();
+			return (
+				page?.items?.find((g) => {
+					const o = g.originalStartTime;
+					if (allDay) return o?.date === want;
+					return o?.dateTime ? new Date(o.dateTime).getTime() === want : false;
+				}) ?? null
 			);
 		},
 

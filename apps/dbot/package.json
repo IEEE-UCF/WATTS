@@ -36,6 +36,7 @@
     "check:tier": "tsx scripts/tier-check.mts",
     "check:signals": "tsx scripts/signals-check.mts",
     "check:notifications": "tsx scripts/notifications-check.mts",
+    "check:recurrence": "tsx scripts/recurrence-check.mts",
     "docker:build": "docker build -f ./Dockerfile -t watts-bot ../..",
     "docker:run": "docker run --rm --env-file ../../.env watts-bot"
   },
@@ -44,6 +45,7 @@
     "@eslint/js": "^9.38.0",
     "@watts/config": "workspace:*",
     "@watts/bot-signals": "workspace:*",
+    "@watts/calendar": "workspace:*",
     "@watts/core": "workspace:*",
     "@watts/db": "workspace:*",
     "@watts/permissions": "workspace:*",
