@@ -20,6 +20,19 @@ export function toGoogleColorId(colorId: string | null | undefined): GoogleColor
 }
 
 /**
+ * The title written to Google Calendar: "[Social] Board Game Night". Colours and
+ * labels don't survive in iCal / Apple / Outlook feeds, so the category goes in the
+ * title too. No category → the title as is. Not doubled if the title already starts
+ * with that tag. Our own `events.title` never stores the prefix.
+ */
+export function withCategoryPrefix(title: string, category: string | null | undefined): string {
+	const tag = category?.trim();
+	if (!tag) return title;
+	if (title.trimStart().toLowerCase().startsWith(`[${tag.toLowerCase()}]`)) return title;
+	return `[${tag}] ${title}`;
+}
+
+/**
  * The 6 categories the chapter already uses, ported from
  * playground/Calendar Sync/categories.py. Used to seed `event_labels`; after that
  * the table is the source of truth and staff edit it in the admin UI.
