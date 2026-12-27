@@ -374,10 +374,10 @@ export const EventLabels = pgTable("event_labels", {
 ]);
 
 // EventSeries: one row per recurring event, mirroring a Google Calendar recurring
-// master. `recurrence` is Google's own array (RRULE + EXDATE lines) so it round-trips
-// unchanged. Each occurrence is still a normal `events` row (check-in, photos, its own
-// page), linked by events.series_id + events.original_start_time; rows exist up to
-// `materialized_until` and are extended as time passes (@watts/core/event-series).
+// event. `recurrence` is Google's own array (RRULE + an EXDATE per deleted date). Each
+// date is still a normal `events` row (check-in, photos, its own page), linked by
+// events.series_id + events.original_start_time; rows exist up to `materialized_until`
+// and are topped up as time passes (@watts/core/event-series).
 export const EventSeries = pgTable("event_series", {
 	id: uuid("id").defaultRandom().primaryKey().notNull(),
 	recurrence: jsonb("recurrence").$type<string[]>().notNull(),
@@ -386,7 +386,7 @@ export const EventSeries = pgTable("event_series", {
 	endTime: timestamp("end_time", { withTimezone: true, mode: 'string' }),
 	timeZone: varchar("time_zone", { length: 64 }).default('America/New_York').notNull(),
 	allDay: boolean("all_day").default(false).notNull(),
-	// false once "Delete → All events" ran; restoring any occurrence brings the series back.
+	// false once the series was turned back into a one-off ("Does not repeat").
 	active: boolean("active").default(true).notNull(),
 	googleCalendarEventId: varchar("google_calendar_event_id", { length: 256 }),
 	materializedUntil: timestamp("materialized_until", { withTimezone: true, mode: 'string' }).notNull(),
@@ -440,11 +440,8 @@ export const Events = pgTable("events", {
 
 	// ── Recurring series (Google-style) ──
 	seriesId: uuid("series_id"),
-	// The slot the series rule gave this occurrence (Google's originalStartTime). Stays put
-	// when this one occurrence is moved, so it still identifies the instance.
+	// The date the series rule gave this occurrence (Google's originalStartTime).
 	originalStartTime: timestamp("original_start_time", { withTimezone: true, mode: 'string' }),
-	// Edited on its own ("This event") → pushed to Google as an instance exception.
-	seriesOverride: boolean("series_override").default(false).notNull(),
 }, (table) => [
 	index("events_idx_committee_id").using("btree", table.committeeId.asc().nullsLast().op("uuid_ops")),
 	index("events_idx_created_at").using("btree", table.createdAt.asc().nullsLast().op("timestamptz_ops")),

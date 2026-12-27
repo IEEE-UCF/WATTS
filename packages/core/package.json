@@ -31,8 +31,8 @@
     "@watts/calendar": "workspace:*",
     "@watts/db": "workspace:*",
     "@watts/permissions": "workspace:*",
-    "drizzle-orm": "0.45.2",
-    "rrule": "^2.8.1"
+    "rrule": "^2.8.1",
+    "drizzle-orm": "0.45.2"
   },
   "devDependencies": {
     "@watts/eslint-config": "workspace:*",

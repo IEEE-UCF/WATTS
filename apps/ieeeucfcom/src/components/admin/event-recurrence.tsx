@@ -2,8 +2,7 @@
 
 // Repeat controls for the admin event form, laid out like Google Calendar's:
 //   • the "Does not repeat ▾" dropdown with date-aware presets,
-//   • the "Custom recurrence" dialog (repeat every N, on days, ends never/on/after),
-//   • the "Edit / Delete recurring event" choice: This event / This and following / All.
+//   • the "Custom recurrence" dialog (repeat every N, on days, ends never/on/after).
 // Rules are Google RRULE strings (@watts/calendar/recurrence), sent to the API as-is.
 
 import { useState } from 'react';
@@ -33,8 +32,6 @@ import {
 	type RuleParts,
 	type Weekday,
 } from '@watts/calendar/recurrence';
-
-export type SeriesScope = 'this' | 'following' | 'all';
 
 /** A calendar date from a datetime-local / date input value ("2026-10-27T18:00"). */
 export interface DateParts {
@@ -72,15 +69,6 @@ export function ruleFor(value: RepeatValue, start: DateParts | null): string | n
 	if (value.preset === 'none') return null;
 	if (value.preset === 'custom') return value.customRule;
 	return start ? presetRule(value.preset, start) : null;
-}
-
-/** Same rule regardless of part order. */
-export function sameRule(a: string | null, b: string | null): boolean {
-	const norm = (r: string | null) => {
-		const p = parseRule(r);
-		return p ? buildRule(p) : null;
-	};
-	return norm(a) === norm(b);
 }
 
 const DAY_LETTERS: Record<Weekday, string> = {
@@ -452,84 +440,5 @@ function CustomRecurrenceForm({
 				</button>
 			</DialogFooter>
 		</>
-	);
-}
-
-// ─────────────────────────── "Edit / Delete recurring event" ───────────────────────────
-
-export function SeriesScopeDialog({
-	open,
-	kind,
-	allowThis = true,
-	isFirst = false,
-	busy = false,
-	onCancel,
-	onConfirm,
-}: {
-	open: boolean;
-	kind: 'edit' | 'delete';
-	/** False when the repeat rule itself changed (Google hides "This event" then). */
-	allowThis?: boolean;
-	/** First occurrence: "This and following" would equal "All events", so Google drops it. */
-	isFirst?: boolean;
-	busy?: boolean;
-	onCancel: () => void;
-	onConfirm: (scope: SeriesScope) => void;
-}) {
-	const options: { value: SeriesScope; label: string }[] = [
-		...(allowThis ? [{ value: 'this' as const, label: 'This event' }] : []),
-		...(isFirst ? [] : [{ value: 'following' as const, label: 'This and following events' }]),
-		{ value: 'all', label: 'All events' },
-	];
-	const [scope, setScope] = useState<SeriesScope>(options[0]!.value);
-	const current = options.some((o) => o.value === scope) ? scope : options[0]!.value;
-
-	return (
-		<Dialog open={open} onOpenChange={(o) => !o && !busy && onCancel()}>
-			<DialogContent className="sm:max-w-xs">
-				<DialogHeader>
-					<DialogTitle>
-						{kind === 'edit' ? 'Edit recurring event' : 'Delete recurring event'}
-					</DialogTitle>
-					<DialogDescription className="sr-only">
-						Choose which occurrences of this repeating event to{' '}
-						{kind === 'edit' ? 'change' : 'delete'}.
-					</DialogDescription>
-				</DialogHeader>
-				<div className="space-y-3 py-1 text-sm">
-					{options.map((o) => (
-						<label key={o.value} className="flex items-center gap-3">
-							<input
-								type="radio"
-								name="series-scope"
-								checked={current === o.value}
-								onChange={() => setScope(o.value)}
-							/>
-							{o.label}
-						</label>
-					))}
-				</div>
-				<DialogFooter>
-					<button
-						type="button"
-						disabled={busy}
-						onClick={onCancel}
-						className="rounded-md px-4 py-2 text-sm text-muted-foreground"
-					>
-						Cancel
-					</button>
-					<button
-						type="button"
-						disabled={busy}
-						onClick={() => onConfirm(current)}
-						className={`rounded-md px-4 py-2 text-sm font-semibold text-white disabled:opacity-50 ${
-							kind === 'delete' ? 'bg-red-600' : 'bg-blue-600'
-						}`}
-					>
-						{busy ? 'Saving…' : 'OK'}
-					</button>
-				</DialogFooter>
-			</DialogContent>
-		</Dialog>
 	);
 }

@@ -231,13 +231,6 @@ export function untilForDate(
 	return utcStamp(wallToUtc({ ...date, h: 23, mi: 59, s: 59 }, opts.timeZone));
 }
 
-/** UNTIL that ends a series just before `occurrenceStart` (for "this and following" splits). */
-export function untilBefore(occurrenceStart: string | Date, opts: { allDay: boolean }): string {
-	const t = new Date(occurrenceStart).getTime();
-	if (opts.allDay) return dateStamp(utcToWall(t - 86_400_000, 'UTC'));
-	return utcStamp(t - 1000);
-}
-
 /** The local date an UNTIL value means, for display / the "ends on" picker. */
 export function untilToDate(until: string, timeZone: string): Pick<Wall, 'y' | 'mo' | 'd'> | null {
 	const t = parseStamp(until, timeZone);

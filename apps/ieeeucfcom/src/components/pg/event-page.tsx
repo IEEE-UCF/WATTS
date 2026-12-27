@@ -118,12 +118,7 @@ export function EventPageView({ event, pageUrl }: { event: PublicEventPage; page
 	) : null;
 
 	const facts = [
-		{
-			label: 'When',
-			value: event.repeats
-				? `${longDate(event)} · ${timeRange(event)} · ${event.repeats}`
-				: `${longDate(event)} · ${timeRange(event)}`,
-		},
+		{ label: 'When', value: `${longDate(event)} · ${timeRange(event)}` },
 		{ label: 'Where', value: where },
 		{
 			label: 'Hosted by',

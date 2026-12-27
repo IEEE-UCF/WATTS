@@ -14,7 +14,6 @@ CREATE TABLE "event_series" (
 --> statement-breakpoint
 ALTER TABLE "events" ADD COLUMN "series_id" uuid;--> statement-breakpoint
 ALTER TABLE "events" ADD COLUMN "original_start_time" timestamp with time zone;--> statement-breakpoint
-ALTER TABLE "events" ADD COLUMN "series_override" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE INDEX "event_series_idx_google_calendar_event_id" ON "event_series" USING btree ("google_calendar_event_id" text_ops);--> statement-breakpoint
 CREATE INDEX "event_series_idx_materialized_until" ON "event_series" USING btree ("materialized_until" timestamptz_ops);--> statement-breakpoint
 ALTER TABLE "events" ADD CONSTRAINT "events_series_id_event_series_id_fk" FOREIGN KEY ("series_id") REFERENCES "public"."event_series"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint

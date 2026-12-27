@@ -1,5 +1,5 @@
 {
-  "id": "47867dbd-d693-465a-b73a-831359ad2d01",
+  "id": "b837245c-63dd-4344-8eb2-45b41af4e5ca",
   "prevId": "27ffd57d-a3b9-4283-ac08-a2337a1211d8",
   "version": "7",
   "dialect": "postgresql",
@@ -1742,13 +1742,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "series_override": {
-          "name": "series_override",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {

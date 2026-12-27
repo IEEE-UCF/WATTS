@@ -10,7 +10,6 @@ import { eventFlyerKey, newPhotoKeys, sanitizeFilename } from '@watts/storage/ke
 import {
 	listActiveEvents,
 	listAllEvents,
-	nextOccurrenceOnly,
 	getEventById,
 	getEventBySlug,
 	createEvent,
@@ -169,14 +168,12 @@ const eventCreateSchema = z.object({
 });
 
 const eventUpdateSchema = eventCreateSchema.partial();
-/** Google's choices for an occurrence of a repeating event. Ignored for one-off events. */
-const seriesScope = z.enum(['this', 'following', 'all']).optional();
 
 export const eventRouter = createTRPCRouter({
 	getAll: publicProcedure.query(async ({ ctx }) => {
 		try {
 			const [events, labels] = await Promise.all([listActiveEvents(ctx.db), listLabels(ctx.db)]);
-			return withLabels(nextOccurrenceOnly(events), labels);
+			return withLabels(events, labels);
 		} catch (error) {
 			mapDomainError(error);
 		}
@@ -207,11 +204,6 @@ export const eventRouter = createTRPCRouter({
 							/** "Weekly on Tuesday, until May 1, 2027" */
 							summary: s.summary,
 							rule: rruleLine(s.recurrence),
-							startTimeRaw: s.startTime,
-							/** First occurrence: "This and following" means "All events" here. */
-							isFirst:
-									!!e.originalStartTime &&
-									new Date(e.originalStartTime).getTime() <= new Date(s.startTime).getTime(),
 						}
 						: null,
 				};
@@ -332,10 +324,10 @@ export const eventRouter = createTRPCRouter({
 		}),
 
 	update: manageEventsSyncsDiscord
-		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema, scope: seriesScope }))
+		.input(z.object({ id: z.string().uuid(), data: eventUpdateSchema }))
 		.mutation(async ({ ctx, input }) => {
 			try {
-				const result = await updateEvent(ctx.db, input.id, input.data, { scope: input.scope });
+				const result = await updateEvent(ctx.db, input.id, input.data);
 				eventPagesChanged(ctx);
 				return { success: true, ...result };
 			} catch (error) {
@@ -344,10 +336,10 @@ export const eventRouter = createTRPCRouter({
 		}),
 
 	delete: manageEventsSyncsDiscord
-		.input(z.object({ id: z.string().uuid(), scope: seriesScope }))
+		.input(z.object({ id: z.string().uuid() }))
 		.mutation(async ({ ctx, input }) => {
 			try {
-				await deleteEvent(ctx.db, input.id, { scope: input.scope });
+				await deleteEvent(ctx.db, input.id);
 				eventPagesChanged(ctx);
 				return { success: true };
 			} catch (error) {

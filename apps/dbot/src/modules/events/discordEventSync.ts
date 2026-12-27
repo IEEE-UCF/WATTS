@@ -14,8 +14,7 @@
 //
 // Repeating events: only the NEXT occurrence of a series has a Discord event at a
 // time (a weekly meeting would otherwise fill the guild's 100-event cap). When it
-// ends, the following pass moves the Discord event on to the next date. Each pass
-// also tops up series running low on future occurrences (extendRecurringSeries).
+// ends, the following pass moves the Discord event on to the next date.
 //
 // The bot's role needs the "Manage Events" permission in that guild. Enable with
 // DISCORD_EVENT_SYNC_ENABLED=true.
@@ -31,7 +30,6 @@ import {
 } from 'discord.js';
 import { eq, isNotNull, or } from 'drizzle-orm';
 import { Events, RoomReservations, Users } from '@watts/db/schema';
-import { extendRecurringSeries } from '@watts/core/event-series';
 
 const NAME_MAX = 100;
 const DESC_MAX = 1000;
@@ -179,14 +177,6 @@ export class DiscordEventSync {
 
 			// Trigger the Live Room Dashboard updates
 			await this.updateRoomDashboard(guild, db, reservations);
-
-			// Keep a year of occurrences for repeating events (usually a no-op).
-			try {
-				const added = await extendRecurringSeries(db);
-				if (added > 0) this.client.logger.log(`Repeating events: created ${added} more occurrence(s).`);
-			} catch (err) {
-				this.client.logger.error('Repeating events: extend failed', err);
-			}
 
 			// Rows that either want a Discord event or currently have one linked.
 			const rows: (typeof Events.$inferSelect)[] = await db

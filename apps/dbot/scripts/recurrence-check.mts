@@ -1,10 +1,10 @@
 /**
  * Checks for repeating events (@watts/core/event-series + @watts/calendar/recurrence):
- * rule expansion (DST, nth weekday, EXDATE, UNTIL, COUNT), Google's preset list and
- * summary text, then the full series lifecycle against a real database — create,
- * edit "this / following / all", move, change the rule, delete, restore, top-up,
- * collapse, and the one-per-series feed view. Google is not configured here, so
- * the calendar client is the no-op one.
+ * rule expansion (DST, nth weekday, EXDATE, UNTIL, COUNT), the repeat dropdown's
+ * presets and summary text, then the series lifecycle against a real database —
+ * create, edit (applies to upcoming dates), move the time, change the rule, delete
+ * and restore a date, top-up, and "Does not repeat". Google is not configured here,
+ * so the calendar client is the no-op one.
  *
  *   pnpm db:reset                                   # wipe + migrate + seed
  *   pnpm --filter @watts/bot check:recurrence
@@ -18,14 +18,7 @@ loadRootEnv();
 import { and, eq, inArray } from 'drizzle-orm';
 import { createNodePgClient } from '@watts/db/node';
 import { EventSeries, Events } from '@watts/db/schema';
-import {
-	createEvent,
-	deleteEvent,
-	listActiveEvents,
-	nextOccurrenceOnly,
-	restoreEvent,
-	updateEvent,
-} from '@watts/core/events';
+import { createEvent, deleteEvent, restoreEvent, updateEvent } from '@watts/core/events';
 import { describeSeries, expandOccurrences, extendRecurringSeries } from '@watts/core/event-series';
 import {
 	describeRule,
@@ -33,7 +26,6 @@ import {
 	matchPreset,
 	presetRule,
 	repeatPresets,
-	untilBefore,
 	untilForDate,
 	utcToWall,
 	wallToUtc,
@@ -91,8 +83,6 @@ console.log('\nRepeat rules\n');
 		expandOccurrences({ recurrence: ['RRULE:FREQ=YEARLY'], startTime: '2026-11-11T00:00:00.000Z', timeZone: NY, allDay: true }, 0, Date.parse('2028-12-31')),
 		['2026-11-11T00:00:00.000Z', '2027-11-11T00:00:00.000Z', '2028-11-11T00:00:00.000Z'],
 	);
-	eq_('untilBefore (timed)', untilBefore('2026-11-04T00:00:00.000Z', { allDay: false }), '20261103T235959Z');
-	eq_('untilBefore (all-day)', untilBefore('2027-11-11T00:00:00.000Z', { allDay: true }), '20271110');
 
 	const start = { y: 2026, mo: 10, d: 27 };
 	eq_(
@@ -167,80 +157,56 @@ try {
 	// 1. create
 	const { first, seriesId } = await newSeries('Recurrence Check');
 	let rows = await seriesRows(seriesId);
-	check('create: a year of weekly rows', rows.length >= 52 && rows.length <= 54, rows.length);
-	check('create: first row is the first occurrence', rows[0]!.id === first.id && rows[0]!.originalStartTime === first.startTime);
-	check('create: every row on a Tuesday at 7:00', rows.every((r) => weekdayOf(utcToWall(r.startTime, NY)) === 'TU' && localHm(r.startTime) === '19:00'));
+	check('create: a year of weekly dates', rows.length >= 52 && rows.length <= 54, rows.length);
+	check('create: the created event is the first date', rows[0]!.id === first.id && rows[0]!.originalStartTime === first.startTime);
+	check('create: every date a Tuesday at 7:00', rows.every((r) => weekdayOf(utcToWall(r.startTime, NY)) === 'TU' && localHm(r.startTime) === '19:00'));
 	const total = rows.length;
 
-	// 2. this event
-	await updateEvent(db, rows[2]!.id, { title: 'Just this one' }, { scope: 'this' });
+	// 2. edit a field on the 3rd date → that date and every upcoming one
+	await updateEvent(db, rows[2]!.id, { location: 'ENG2 102' });
 	rows = await seriesRows(seriesId);
-	check('this: only that date renamed', rows.filter((r) => r.title === 'Just this one').length === 1 && rows[2]!.title === 'Just this one');
-	check('this: becomes a Google exception', rows[2]!.seriesOverride === true);
-	await updateEvent(db, rows[3]!.id, { roomReservationStatus: 'pending' }, { scope: 'this' });
-	rows = await seriesRows(seriesId);
-	check('this: a room change is not a Google exception', rows[3]!.seriesOverride === false);
+	check('edit: location reaches every upcoming date', rows.every((r) => r.location === 'ENG2 102'));
+	check('edit: titles untouched', rows.every((r) => r.title === 'Recurrence Check'));
+	await updateEvent(db, rows[3]!.id, { roomReservationStatus: 'pending' });
+	check('edit: a room reservation stays on its own date', rows.length === (await seriesRows(seriesId)).length);
 
-	// 3. all events — a field
-	await updateEvent(db, rows[4]!.id, { location: 'ENG2 102', title: 'Recurrence Check' }, { scope: 'all' });
-	rows = await seriesRows(seriesId);
-	check('all: location reaches every date', rows.every((r) => r.location === 'ENG2 102'));
-	check('all: unchanged title leaves the exception alone', rows[2]!.title === 'Just this one');
-
-	// 4. all events — move the time 7 → 8 PM
+	// 3. move the time 7 → 8 PM from the 5th date
 	const ids = rows.map((r) => r.id).join();
 	const moved = new Date(Date.parse(rows[4]!.startTime) + 3_600_000).toISOString();
-	const movedEnd = new Date(Date.parse(moved) + 3_600_000).toISOString();
-	await updateEvent(db, rows[4]!.id, { startTime: moved, endTime: movedEnd }, { scope: 'all' });
+	await updateEvent(db, rows[4]!.id, { startTime: moved, endTime: new Date(Date.parse(moved) + 3_600_000).toISOString() });
 	rows = await seriesRows(seriesId);
-	check('all + new time: upcoming dates move to 8:00', rows.every((r) => localHm(r.startTime) === '20:00'), rows.map((r) => localHm(r.startTime)).slice(0, 6));
-	check('all + new time: same rows kept (ids / numbers / URLs)', rows.map((r) => r.id).join() === ids);
-	check('all + new time: exceptions reset, like Google', rows.every((r) => !r.seriesOverride));
-	check('all + new time: series start moved too', localHm((await getSeries(seriesId)).startTime) === '20:00');
+	check('new time: every date moves to 8:00', rows.every((r) => localHm(r.startTime) === '20:00'), rows.map((r) => localHm(r.startTime)).slice(0, 6));
+	check('new time: same rows kept (ids / numbers / URLs)', rows.map((r) => r.id).join() === ids);
+	check('new time: series start moved too', localHm((await getSeries(seriesId)).startTime) === '20:00');
 
-	// 5. delete this → restore
+	// 4. delete one date → restore it
 	const second = rows[1]!;
-	await deleteEvent(db, second.id, { scope: 'this' });
+	await deleteEvent(db, second.id);
 	let s = await getSeries(seriesId);
-	check('delete this: archived + EXDATE added', s.recurrence.some((l) => l.startsWith('EXDATE')) && (await seriesRows(seriesId))[1]!.active === false);
-	check('delete this: expansion skips the date', !expandOccurrences(s, Date.parse(second.originalStartTime!) - 1000, Date.parse(second.originalStartTime!) + 1000).length);
+	check('delete date: archived + skipped in the rule', s.recurrence.some((l) => l.startsWith('EXDATE')) && (await seriesRows(seriesId))[1]!.active === false);
+	check('delete date: the rest of the series stays', (await seriesRows(seriesId)).filter((r) => r.active).length === total - 1);
 	await restoreEvent(db, second.id);
 	s = await getSeries(seriesId);
 	rows = await seriesRows(seriesId);
-	check('restore: back in the series, EXDATE gone', rows[1]!.active && rows[1]!.seriesId === seriesId && !s.recurrence.some((l) => l.startsWith('EXDATE')));
+	check('restore: back in the series, skip removed', rows[1]!.active && rows[1]!.seriesId === seriesId && !s.recurrence.some((l) => l.startsWith('EXDATE')));
 
-	// 6. this and following — split at the 10th
-	const tenth = rows[9]!;
-	await updateEvent(db, tenth.id, { title: 'Second half' }, { scope: 'following' });
+	// 5. a deleted date stays deleted when the time moves
+	await deleteEvent(db, rows[6]!.id);
+	const back = new Date(Date.parse(rows[4]!.startTime) - 3_600_000).toISOString();
+	await updateEvent(db, rows[4]!.id, { startTime: back, endTime: new Date(Date.parse(back) + 3_600_000).toISOString() });
 	s = await getSeries(seriesId);
-	const [movedRow] = await db.select().from(Events).where(eq(Events.id, tenth.id));
-	const newSeriesId = movedRow!.seriesId!;
-	createdSeries.add(newSeriesId);
-	const before = await seriesRows(seriesId);
-	const after = await seriesRows(newSeriesId);
-	check('following: old series now ends (UNTIL)', /UNTIL=/u.test(s.recurrence[0]!), s.recurrence);
-	check('following: 9 dates stay, the rest move to a new series', before.length === 9 && after.length === total - 9, [before.length, after.length]);
-	check('following: new title only from the split on', after.every((r) => r.title === 'Second half') && before.every((r) => r.title !== 'Second half'));
-	check('following: old series expands to exactly its 9 dates', expandOccurrences(s, 0, Date.now() + 800 * 86_400_000).length === 9);
+	const active = (await seriesRows(seriesId)).filter((r) => r.active);
+	check('moved again: deleted date still skipped', active.length === total - 1 && active.every((r) => localHm(r.startTime) === '19:00'), active.length);
 
-	// 7. all — change the rule weekly → every 2 weeks (on the new series)
-	await updateEvent(db, after[0]!.id, { recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU'] }, { scope: 'all' });
-	const biweekly = await seriesRows(newSeriesId);
-	check('new rule: about half as many dates', Math.abs(biweekly.length - Math.ceil(after.length / 2)) <= 1, [after.length, biweekly.length]);
-	check('new rule: rows reused, not recreated', biweekly.every((r) => after.some((a) => a.id === r.id)));
-	check('new rule: summary text', describeSeries(await getSeries(newSeriesId)) === 'Every 2 weeks on Tuesday', describeSeries(await getSeries(newSeriesId)));
+	// 6. change the rule to every 2 weeks
+	const before = active.length;
+	await updateEvent(db, active[0]!.id, { recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU'] });
+	const biweekly = (await seriesRows(seriesId)).filter((r) => r.active);
+	check('new rule: about half as many dates', Math.abs(biweekly.length - Math.ceil(total / 2)) <= 1, [before, biweekly.length]);
+	check('new rule: rows reused, not recreated', biweekly.every((r) => active.some((a) => a.id === r.id)));
+	check('new rule: summary text', describeSeries(await getSeries(seriesId)) === 'Every 2 weeks on Tuesday', describeSeries(await getSeries(seriesId)));
 
-	// 8. delete this and following (on the new series' 3rd date)
-	const third = biweekly[2]!;
-	await deleteEvent(db, third.id, { scope: 'following' });
-	const left = await seriesRows(newSeriesId);
-	check('delete following: later dates gone, this one archived', left.length === 3 && left[2]!.id === third.id && !left[2]!.active, left.length);
-
-	// 9. feed view: one upcoming date per series
-	const feed = nextOccurrenceOnly(await listActiveEvents(db)).filter((e) => e.seriesId === seriesId);
-	check('feed: only the next date of a series', feed.filter((e) => Date.parse(e.startTime) > Date.now()).length === 1, feed.length);
-
-	// 10. top-up: pretend only two months were made
+	// 7. top-up: pretend only two months were made
 	const { seriesId: topId } = await newSeries('Recurrence Top-up');
 	const full = (await seriesRows(topId)).length;
 	const cut = new Date(Date.now() + 60 * 86_400_000).toISOString();
@@ -249,13 +215,13 @@ try {
 	await db.update(EventSeries).set({ materializedUntil: cut }).where(eq(EventSeries.id, topId));
 	await extendRecurringSeries(db);
 	const again = await seriesRows(topId);
-	check('top-up: occurrences recreated to a year out', again.length === full, [full, again.length]);
+	check('top-up: dates recreated to a year out', again.length === full, [full, again.length]);
 	check('top-up: no duplicate dates', new Set(again.map((r) => r.originalStartTime)).size === again.length);
 	check('top-up: a second run adds nothing', (await extendRecurringSeries(db)) === 0);
 
-	// 11. "Does not repeat" for all events
+	// 8. "Does not repeat"
 	const topRows = await seriesRows(topId);
-	await updateEvent(db, topRows[1]!.id, { recurrence: null }, { scope: 'all' });
+	await updateEvent(db, topRows[1]!.id, { recurrence: null });
 	const [single] = await db.select().from(Events).where(eq(Events.id, topRows[1]!.id));
 	const stillThere = await db
 		.select({ id: Events.id })
@@ -265,14 +231,22 @@ try {
 	check('stop repeating: the other upcoming dates are gone', stillThere.length === 1, stillThere.length);
 	check('stop repeating: series marked inactive', (await getSeries(topId)).active === false);
 
-	// 12. bad rule is refused
+	// 9. one-off → repeating via edit
+	const { event: oneOff } = await createEvent(db, { title: 'Later repeating', description: TAG, location: 'x', startTime: tuesday7pm(2).start, timeZone: NY });
+	await updateEvent(db, oneOff!.id, { recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4'] });
+	const [nowSeries] = await db.select().from(Events).where(eq(Events.id, oneOff!.id));
+	createdSeries.add(nowSeries!.seriesId!);
+	check('edit a one-off to repeat: 4 dates', (await seriesRows(nowSeries!.seriesId!)).length === 4);
+
+	// 10. bad rule is refused before anything is saved
 	let refused = false;
 	try {
 		await createEvent(db, { title: 'bad', description: TAG, location: 'x', startTime: tuesday7pm(1).start, recurrence: ['FREQ=SOMETIMES'] });
 	} catch {
 		refused = true;
 	}
-	check('an invalid rule is refused', refused);
+	const bad = await db.select({ id: Events.id }).from(Events).where(and(eq(Events.title, 'bad'), eq(Events.description, TAG)));
+	check('an invalid rule is refused, nothing saved', refused && bad.length === 0);
 } finally {
 	// Clean up everything this run made.
 	const ids = [...createdSeries];

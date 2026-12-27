@@ -11,13 +11,10 @@ import { EventCalendar, monthKeyOf } from './event-calendar';
 import {
 	NO_REPEAT,
 	RepeatSelect,
-	SeriesScopeDialog,
 	datePartsOf,
 	repeatValueFor,
 	ruleFor,
-	sameRule,
 	type RepeatValue,
-	type SeriesScope,
 } from './event-recurrence';
 import {
 	EMPTY_FILTERS,
@@ -418,8 +415,6 @@ function EventForm({
 	const create = trpc.event.create.useMutation();
 	const update = trpc.event.update.useMutation();
 	const pending = create.isPending || update.isPending || uploadingFlyer;
-	// Saving an occurrence of a repeating event asks Google's question first.
-	const [askScope, setAskScope] = useState<{ ruleChanged: boolean } | null>(null);
 	const startDate = datePartsOf(form.startTime);
 	const rule = ruleFor(form.repeat, startDate);
 	const error = create.error?.message ?? update.error?.message ?? null;
@@ -428,17 +423,8 @@ function EventForm({
 		setForm((f) => ({ ...f, [key]: value }));
 	}
 
-	function submit(e: React.FormEvent) {
+	async function submit(e: React.FormEvent) {
 		e.preventDefault();
-		if (editing?.series) {
-			setAskScope({ ruleChanged: !sameRule(rule, editing.series.rule) });
-			return;
-		}
-		void save();
-	}
-
-	async function save(scope?: SeriesScope) {
-		setAskScope(null);
 		const payload = {
 			title: form.title,
 			location: form.location,
@@ -474,7 +460,7 @@ function EventForm({
 		let eventId: string | undefined;
 		try {
 			if (editing) {
-				await update.mutateAsync({ id: editing.id, data: payload, scope });
+				await update.mutateAsync({ id: editing.id, data: payload });
 				eventId = editing.id;
 			} else {
 				eventId = (await create.mutateAsync(payload))?.event.id;
@@ -603,9 +589,8 @@ function EventForm({
 								/>
 								{editing?.series && (
 									<span className="mt-1 block text-xs text-muted-foreground-dim">
-										One date of a repeating event ({editing.series.summary}).
-										Saving asks whether to change just this date, this and
-										following dates, or all of them, like Google Calendar.
+										Repeats: {editing.series.summary}. Changes apply to this
+										date and every upcoming one; past dates keep their history.
 									</span>
 								)}
 							</label>
@@ -899,15 +884,6 @@ function EventForm({
 					</button>
 				</div>
 			</form>
-			<SeriesScopeDialog
-				open={askScope !== null}
-				kind="edit"
-				allowThis={!askScope?.ruleChanged}
-				isFirst={editing?.series?.isFirst ?? false}
-				busy={pending}
-				onCancel={() => setAskScope(null)}
-				onConfirm={(scope) => void save(scope)}
-			/>
 		</DialogContent>
 	);
 }
@@ -1120,20 +1096,17 @@ export function EventManager({
 	const importGoogle = trpc.event.importFromGoogle.useMutation();
 	const deleteBusy = del.isPending || hardDel.isPending;
 
-	async function confirmDelete(scope?: SeriesScope) {
+	async function confirmDelete() {
 		if (!pendingDelete) return;
 		const { ev, mode } = pendingDelete;
 		try {
 			if (mode === 'archive') {
-				await del.mutateAsync({ id: ev.id, scope });
+				await del.mutateAsync({ id: ev.id });
 				setBanner({
 					kind: 'ok',
-					text:
-						scope === 'all'
-							? `Deleted every date of “${ev.title}”.`
-							: scope === 'following'
-								? `Deleted “${ev.title}” from ${ev.startTime} on.`
-								: `Archived “${ev.title}”.`,
+					text: ev.series
+						? `Deleted the ${ev.startTime} date of “${ev.title}”. The rest of the series stays.`
+						: `Archived “${ev.title}”.`,
 				});
 			} else {
 				await hardDel.mutateAsync({ id: ev.id });
@@ -1907,16 +1880,7 @@ export function EventManager({
 
 			<EventAttendeesSheet eventId={attendeesFor} onClose={() => setAttendeesFor(null)} />
 
-			{/* One date of a repeating event: Google's "Delete recurring event" choice. */}
-			<SeriesScopeDialog
-				open={pendingDelete?.mode === 'archive' && Boolean(pendingDelete.ev.series)}
-				kind="delete"
-				isFirst={pendingDelete?.ev.series?.isFirst ?? false}
-				busy={deleteBusy}
-				onCancel={() => setPendingDelete(null)}
-				onConfirm={(scope) => void confirmDelete(scope)}
-			/>
-			{pendingDelete && !(pendingDelete.mode === 'archive' && pendingDelete.ev.series) && (
+			{pendingDelete && (
 				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
 					<div className="w-full max-w-md rounded-lg border border-input bg-card p-6">
 						{pendingDelete.mode === 'archive' ? (
@@ -1925,11 +1889,10 @@ export function EventManager({
 									Archive “{pendingDelete.ev.title}”?
 								</h3>
 								<p className="mb-5 text-sm text-muted-foreground">
-									It's removed from the website
-									{pendingDelete.ev.googleCalendarEventId
-										? ' and Google Calendar'
-										: ''}
-									, but kept here with its attendee history. You can restore or
+									{pendingDelete.ev.series
+										? 'Only this date is removed (here and on Google Calendar); the rest of the repeating event stays. '
+										: `It's removed from the website${pendingDelete.ev.googleCalendarEventId ? ' and Google Calendar' : ''}. `}
+									It's kept here with its attendee history. You can restore or
 									permanently delete it from “Show archived”.
 								</p>
 								<div className="flex justify-end gap-3">
