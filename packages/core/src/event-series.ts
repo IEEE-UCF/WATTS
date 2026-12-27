@@ -13,32 +13,26 @@
 //   • set "Does not repeat" → that date becomes a one-off, the later dates go
 //   • delete / restore / permanently delete a single date
 // Dates are topped up to a year ahead when the admin events list loads.
+//
+// This file only materialises rows. What a recurrence means (parsing, expansion,
+// COUNT / UNTIL / EXDATE, splitting, moving) is @watts/calendar/recurrence — rrule
+// and Luxon over Google's `recurrence[]`, the single stored representation.
 
-import * as rrulePkg from 'rrule';
 import { and, asc, desc, eq, gte, inArray, lt, ne } from 'drizzle-orm';
 import type { WattsDb } from '@watts/db';
 import { EventAttendees, EventPhotos, EventSeries, Events } from '@watts/db/schema';
 import {
-	MAX_OCCURRENCES,
-	buildRule,
-	dateStamp,
-	describeRule,
+	describeRecurrence,
 	exdateLine,
-	exdateTimes,
-	parseRule,
-	parseStamp,
+	expandOccurrences,
+	moveSeries,
+	recurrenceError,
 	rruleLine,
-	utcStamp,
-	utcToWall,
-	wallToUtc,
-	type Wall,
+	sameRule,
+	splitRecurrence,
 } from '@watts/calendar/recurrence';
 import { DomainError } from './errors';
 import { applyEventPatch, eventSlug, googlePayloadFor, syncEventToGoogle, type UpdateEventInput } from './events';
-
-// rrule ships ESM (Next bundles it) and a UMD build (what Node loads for the bot,
-// where only a default export exists) — take RRule from whichever we got.
-const { RRule } = ((rrulePkg as { default?: typeof rrulePkg }).default ?? rrulePkg) as typeof rrulePkg;
 
 type EventRow = typeof Events.$inferSelect;
 type SeriesRow = typeof EventSeries.$inferSelect;
@@ -52,89 +46,16 @@ const DAY = 86_400_000;
 const iso = (t: number | string | Date) => new Date(t).toISOString();
 const ms = (t: string | Date) => new Date(t).getTime();
 
-// ─────────────────────────── expansion ───────────────────────────
-
-interface SeriesTiming {
-	recurrence: string[];
-	startTime: string;
-	timeZone: string;
-	allDay: boolean;
-}
-
-/** All-day events are stored as UTC midnights, so their wall clock is UTC. */
-const zoneOf = (s: { allDay: boolean; timeZone: string }) => (s.allDay ? 'UTC' : s.timeZone);
-const floating = (w: Wall) => new Date(Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi, w.s));
-const fromFloating = (d: Date): Wall => ({
-	y: d.getUTCFullYear(),
-	mo: d.getUTCMonth() + 1,
-	d: d.getUTCDate(),
-	h: d.getUTCHours(),
-	mi: d.getUTCMinutes(),
-	s: d.getUTCSeconds(),
-});
-
-/**
- * Start times (UTC ISO) of a series' dates between two instants, inclusive, minus
- * deleted dates. The rule runs in the event's own local time ("7 PM every Tuesday"
- * stays 7 PM across DST), then each date is converted to UTC.
- */
-export function expandOccurrences(s: SeriesTiming, fromMs: number, toMs: number): string[] {
-	const line = rruleLine(s.recurrence);
-	const parts = parseRule(line);
-	if (!line || !parts || toMs < fromMs) return [];
-	const zone = zoneOf(s);
-	const options = RRule.parseString(line.replace(/^RRULE:/iu, ''));
-	options.dtstart = floating(utcToWall(s.startTime, zone));
-	options.tzid = null;
-	if (parts.until) {
-		if (parts.until.includes('T')) {
-			const real = parseStamp(parts.until, zone);
-			options.until = real ? floating(utcToWall(real, zone)) : null;
-		} else {
-			// A bare date means "through that day".
-			const d = parseStamp(parts.until, 'UTC');
-			options.until = d ? floating({ ...utcToWall(d, 'UTC'), h: 23, mi: 59, s: 59 }) : null;
-		}
-	}
-	const rule = new RRule(options);
-	const ex = exdateTimes(s.recurrence, zone);
-	const out: string[] = [];
-	rule.between(floating(utcToWall(fromMs, zone)), floating(utcToWall(toMs, zone)), true, (d) => {
-		const t = wallToUtc(fromFloating(d), zone).getTime();
-		if (!ex.has(t)) out.push(iso(t));
-		return out.length < MAX_OCCURRENCES;
-	});
-	return out;
-}
-
-/** Throws unless `recurrence` holds one RRULE we can expand. Returns the cleaned lines. */
+/** Throws unless `recurrence` is a usable rule. Returns the RRULE / EXDATE / RDATE lines. */
 export function validateRecurrence(recurrence: string[]): string[] {
-	const lines = recurrence.map((l) => l.trim()).filter((l) => /^(RRULE|EXDATE)/iu.test(l));
-	const rule = rruleLine(lines);
-	if (!rule || !parseRule(rule)) {
-		throw new DomainError('BAD_REQUEST', 'Repeat rule is not valid (expected an RRULE line)');
-	}
-	try {
-		RRule.parseString(rule.replace(/^RRULE:/iu, ''));
-	} catch {
-		throw new DomainError('BAD_REQUEST', 'Repeat rule is not valid');
-	}
+	const lines = recurrence.map((l) => l.trim()).filter((l) => /^(RRULE|EXDATE|RDATE)/iu.test(l));
+	const error = recurrenceError(lines);
+	if (error) throw new DomainError('BAD_REQUEST', error);
 	return lines;
 }
 
-/** Same rule, ignoring EXDATEs and the order of RRULE parts. */
-function sameRule(a: readonly string[], b: readonly string[]): boolean {
-	const norm = (r: readonly string[]) => {
-		const p = parseRule(rruleLine(r));
-		return p ? buildRule(p) : null;
-	};
-	return norm(a) === norm(b);
-}
-
-/** "Weekly on Tuesday, until May 1, 2027" — shown in the admin list. */
-export function describeSeries(s: SeriesTiming): string | null {
-	return describeRule(rruleLine(s.recurrence), utcToWall(s.startTime, zoneOf(s)), s.timeZone);
-}
+/** "Every week on Thursday until April 29, 2027" — shown in the admin list. */
+export const describeSeries = describeRecurrence;
 
 // ─────────────────────────── rows ───────────────────────────
 
@@ -437,29 +358,11 @@ function withoutTiming(data: UpdateEventInput): UpdateEventInput {
 	return rest;
 }
 
-/** UNTIL that ends a series just before `slot` (Google's "this and following" split). */
-function untilBefore(slot: string, allDay: boolean): string {
-	if (allDay) return dateStamp(utcToWall(ms(slot) - DAY, 'UTC'));
-	return utcStamp(ms(slot) - 1000);
-}
-
-const exdatesBefore = (s: SeriesRow, slot: string) =>
-	s.recurrence.filter((l) => /^EXDATE/iu.test(l) && [...exdateTimes([l], zoneOf(s))].every((t) => t < ms(slot)));
-const exdatesFrom = (s: SeriesRow, slot: string) =>
-	s.recurrence.filter((l) => /^EXDATE/iu.test(l) && !exdatesBefore(s, slot).includes(l));
-
-/** End a series just before `slot`: COUNT becomes an UNTIL, later EXDATEs go. */
+/** End a series just before `slot` (COUNT becomes an UNTIL, later EXDATEs go). */
 async function truncateBefore(db: WattsDb, series: SeriesRow, slot: string) {
-	const parts = parseRule(rruleLine(series.recurrence))!;
 	await db
 		.update(EventSeries)
-		.set({
-			recurrence: [
-				buildRule({ ...parts, count: undefined, until: untilBefore(slot, series.allDay) }),
-				...exdatesBefore(series, slot),
-			],
-			updatedAt: iso(Date.now()),
-		})
+		.set({ recurrence: splitRecurrence(series, slot).before, updatedAt: iso(Date.now()) })
 		.where(eq(EventSeries.id, series.id));
 }
 
@@ -486,7 +389,8 @@ export async function updateSeriesOccurrence(
 	const slot = row.originalStartTime ?? row.startTime;
 	const changed = changedKeys(row, data);
 	const newRule = data.recurrence ? validateRecurrence(data.recurrence) : null;
-	const ruleChanged = data.recurrence === null || (newRule !== null && !sameRule(newRule, series.recurrence));
+	const ruleChanged =
+		data.recurrence === null || (newRule !== null && !sameRule(rruleLine(newRule), rruleLine(series.recurrence)));
 
 	if (scope === 'this') {
 		if (ruleChanged) {
@@ -510,18 +414,11 @@ export async function updateSeriesOccurrence(
 	// The series this date and the later ones end up in.
 	let target = series;
 	if (!isFirst) {
-		const oldParts = parseRule(rruleLine(series.recurrence))!;
-		let rule = buildRule({ ...oldParts, until: oldParts.until });
-		if (oldParts.count) {
-			// Carry the remaining count over (COUNT includes deleted dates, so count without EXDATEs).
-			const rruleOnly = { ...series, recurrence: [rruleLine(series.recurrence)!] };
-			const used = expandOccurrences(rruleOnly, ms(series.startTime), ms(slot) - 1).length;
-			rule = buildRule({ ...oldParts, count: Math.max(1, oldParts.count - used) });
-		}
+		const { before, after } = splitRecurrence(series, slot);
 		const [fresh] = await db
 			.insert(EventSeries)
 			.values({
-				recurrence: [rule, ...exdatesFrom(series, slot)],
+				recurrence: after,
 				startTime: slot,
 				endTime: row.endTime ? iso(ms(slot) + (ms(row.endTime) - ms(row.startTime))) : null,
 				timeZone: series.timeZone,
@@ -530,7 +427,10 @@ export async function updateSeriesOccurrence(
 			})
 			.returning();
 		target = fresh!;
-		await truncateBefore(db, series, slot);
+		await db
+			.update(EventSeries)
+			.set({ recurrence: before, updatedAt: iso(Date.now()) })
+			.where(eq(EventSeries.id, series.id));
 		await db
 			.update(Events)
 			.set({ seriesId: target.id, updatedAt: iso(Date.now()) })
@@ -558,26 +458,12 @@ export async function updateSeriesOccurrence(
 	const timingChanged = changed.some((k) => (TIMING_FIELDS as readonly string[]).includes(k));
 	if (timingChanged || ruleChanged) {
 		const t = editedTiming(row, data);
-		const oldZone = zoneOf(target);
-		const newZone = t.allDay ? 'UTC' : t.timeZone;
-		const from = utcToWall(slot, oldZone);
-		const moved = utcToWall(t.start, newZone);
-		const dayShift = Math.round(
-			(Date.UTC(moved.y, moved.mo - 1, moved.d) - Date.UTC(from.y, from.mo - 1, from.d)) / DAY,
-		);
-		const shift = (instant: string | number) => {
-			const w = utcToWall(instant, oldZone);
-			const d = new Date(Date.UTC(w.y, w.mo - 1, w.d + dayShift));
-			const day = { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate() };
-			return wallToUtc({ ...day, h: moved.h, mi: moved.mi, s: moved.s }, newZone);
-		};
-		const start = iso(shift(target.startTime));
-		// Same rule: deleted dates move with the series. New rule: start clean.
-		const exdates = ruleChanged
-			? []
-			: [...exdateTimes(target.recurrence, oldZone)].map((x) =>
-					exdateLine(shift(x), { allDay: t.allDay, timeZone: t.timeZone }),
-				);
+		const { startTime: start, recurrence } = moveSeries(target, slot, {
+			start: t.start,
+			timeZone: t.timeZone,
+			allDay: t.allDay,
+			rule: newRule ? rruleLine(newRule) : null,
+		});
 		const [updated] = await db
 			.update(EventSeries)
 			.set({
@@ -585,7 +471,7 @@ export async function updateSeriesOccurrence(
 				endTime: t.dur != null ? iso(ms(start) + t.dur) : null,
 				timeZone: t.timeZone,
 				allDay: t.allDay,
-				recurrence: [rruleLine(newRule ?? target.recurrence)!, ...exdates],
+				recurrence,
 				updatedAt: iso(Date.now()),
 			})
 			.where(eq(EventSeries.id, target.id))

@@ -1,384 +1,310 @@
-// Recurring-event rules, kept in Google Calendar's own format.
+// Repeating events: one source of truth for recurrence.
 //
-// A series stores Google's `recurrence` array verbatim, e.g.
-//   ["RRULE:FREQ=WEEKLY;BYDAY=TU;UNTIL=20270501T035959Z",
-//    "EXDATE;TZID=America/New_York:20270105T190000"]
-// so it round-trips to Google unchanged. This module is pure (no deps, safe in the
-// browser): parse/build the RRULE parts the repeat picker edits, Google's preset list
-// ("Weekly on Tuesday", "Monthly on the second Tuesday"…), the human description, and
-// EXDATE / UNTIL helpers. Expanding a rule into dates lives in @watts/core
-// (event-series.ts), which uses the `rrule` library for full RFC 5545 coverage.
+// A series is stored as Google Calendar's own `recurrence[]` (RFC 5545 RRULE plus an
+// EXDATE per deleted date) — that array is the only persisted representation, and it
+// goes to Google unchanged. Everything that interprets it — parsing, validation,
+// expansion, COUNT / UNTIL / EXDATE — is the `rrule` library (RRuleSet). Time-zone
+// and wall-clock maths is Luxon. This file is a thin layer over the two:
+//
+//   • rrule runs on "floating" dates (UTC fields = the event's local wall time), its
+//     documented way to stay DST-safe: "7 PM every Tuesday" stays 7 PM all year.
+//     Luxon converts between real instants and floating dates.
+//   • Google writes EXDATE as local wall time (EXDATE;TZID=…:20270318T180000), which
+//     rrulestr reads as a floating date — the same convention, no extra parsing.
+//   • UNTIL is an absolute instant, so it is re-expressed in local wall time too.
+//
+// WATTS-specific code here is only the repeat dropdown's preset labels. Pure and
+// browser-safe: used by @watts/core (materialising rows) and the admin form.
 
-export type Freq = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY';
-export type Weekday = 'SU' | 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA';
+import * as rrulePkg from 'rrule';
+import { DateTime } from 'luxon';
 
-export const WEEKDAYS: readonly Weekday[] = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-const WEEKDAY_NAMES: Record<Weekday, string> = {
-	SU: 'Sunday',
-	MO: 'Monday',
-	TU: 'Tuesday',
-	WE: 'Wednesday',
-	TH: 'Thursday',
-	FR: 'Friday',
-	SA: 'Saturday',
-};
-const ORDINALS: Record<number, string> = {
-	1: 'first',
-	2: 'second',
-	3: 'third',
-	4: 'fourth',
-	5: 'fifth',
-	[-1]: 'last',
-};
-const MONTH_NAMES = [
-	'January',
-	'February',
-	'March',
-	'April',
-	'May',
-	'June',
-	'July',
-	'August',
-	'September',
-	'October',
-	'November',
-	'December',
-];
+// rrule ships ESM (Next bundles it) and a UMD build (what Node loads for the bot,
+// where only a default export exists) — take the exports from whichever we got.
+const rr = ((rrulePkg as { default?: typeof rrulePkg }).default ?? rrulePkg) as typeof rrulePkg;
+export const { RRule, RRuleSet, rrulestr } = rr;
+export type RRuleOptions = rrulePkg.Options;
 
-/** Longest series we materialise / accept from the picker. Matches Google's 730-instance cap closely enough. */
+/** Most dates a series ever expands to at once. */
 export const MAX_OCCURRENCES = 730;
 
-// ─────────────────────────── wall-clock time in a zone ───────────────────────────
+/** The fields of a series the recurrence needs (event_series row, or a draft). */
+export interface SeriesTiming {
+	recurrence: readonly string[];
+	/** First date's start (DTSTART), any ISO / Postgres timestamp string. */
+	startTime: string;
+	timeZone: string;
+	allDay: boolean;
+}
 
-/** A local date-time in some zone, month 1-12. */
-export interface Wall {
+/** A calendar date, month 1–12. */
+export interface DateParts {
 	y: number;
 	mo: number;
 	d: number;
-	h: number;
-	mi: number;
-	s: number;
 }
 
-const partsFmt = new Map<string, Intl.DateTimeFormat>();
-function fmtFor(timeZone: string) {
-	let f = partsFmt.get(timeZone);
-	if (!f) {
-		f = new Intl.DateTimeFormat('en-US', {
-			timeZone,
-			hourCycle: 'h23',
-			year: 'numeric',
-			month: '2-digit',
-			day: '2-digit',
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit',
-		});
-		partsFmt.set(timeZone, f);
-	}
-	return f;
+const FREQS = new Set<number>([rr.RRule.DAILY, rr.RRule.WEEKLY, rr.RRule.MONTHLY, rr.RRule.YEARLY]);
+
+/** All-day events are stored as UTC midnights, so their wall clock is UTC. */
+const zoneOf = (s: { allDay: boolean; timeZone: string }) => (s.allDay ? 'UTC' : s.timeZone);
+const instant = (t: string | number | Date) => new Date(t);
+
+/** Real instant → floating date (UTC fields = wall time in `zone`). */
+function toFloating(t: string | number | Date, zone: string): Date {
+	const w = DateTime.fromJSDate(instant(t), { zone });
+	return new Date(Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second));
 }
 
-/** The wall-clock time an instant shows in `timeZone`. */
-export function utcToWall(instant: Date | string | number, timeZone: string): Wall {
-	const t = new Date(instant);
-	const p = Object.fromEntries(fmtFor(timeZone).formatToParts(t).map((x) => [x.type, x.value]));
-	return {
-		y: Number(p.year),
-		mo: Number(p.month),
-		d: Number(p.day),
-		h: Number(p.hour) % 24,
-		mi: Number(p.minute),
-		s: Number(p.second),
-	};
+/** Floating date → real instant in `zone` (Luxon resolves DST gaps / overlaps). */
+function fromFloating(d: Date, zone: string): Date {
+	return DateTime.fromObject(
+		{
+			year: d.getUTCFullYear(),
+			month: d.getUTCMonth() + 1,
+			day: d.getUTCDate(),
+			hour: d.getUTCHours(),
+			minute: d.getUTCMinutes(),
+			second: d.getUTCSeconds(),
+		},
+		{ zone },
+	).toJSDate();
 }
 
-function wallAsUtcMs(w: Wall): number {
-	return Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi, w.s);
-}
-
-/** The instant a wall-clock time in `timeZone` happens at (DST-aware). */
-export function wallToUtc(w: Wall, timeZone: string): Date {
-	const guess = wallAsUtcMs(w);
-	const offset = (ts: number) => wallAsUtcMs(utcToWall(ts, timeZone)) - ts;
-	let ts = guess - offset(guess);
-	const second = offset(ts);
-	if (guess - second !== ts) ts = guess - second;
-	return new Date(ts);
-}
-
-const pad = (n: number, w = 2) => String(n).padStart(w, '0');
-
-/** "20270105T190000" (no zone) — Google's TZID-qualified local form. */
-export function wallStamp(w: Wall): string {
-	return `${pad(w.y, 4)}${pad(w.mo)}${pad(w.d)}T${pad(w.h)}${pad(w.mi)}${pad(w.s)}`;
-}
-
-/** "20270105T000000Z" */
-export function utcStamp(instant: Date | string | number): string {
-	return wallStamp(utcToWall(instant, 'UTC')) + 'Z';
-}
-
-/** "20270105" */
-export function dateStamp(w: Pick<Wall, 'y' | 'mo' | 'd'>): string {
-	return `${pad(w.y, 4)}${pad(w.mo)}${pad(w.d)}`;
-}
-
-/** Parse "20270105", "20270105T190000" or "20270105T190000Z" (Z → UTC, else `timeZone`). */
-export function parseStamp(stamp: string, timeZone: string): Date | null {
-	const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/u.exec(stamp.trim());
-	if (!m) return null;
-	const w: Wall = {
-		y: Number(m[1]),
-		mo: Number(m[2]),
-		d: Number(m[3]),
-		h: Number(m[4] ?? 0),
-		mi: Number(m[5] ?? 0),
-		s: Number(m[6] ?? 0),
-	};
-	return m[7] || !m[4] ? new Date(wallAsUtcMs(w)) : wallToUtc(w, timeZone);
-}
-
-/** Day of week (SU..SA) of a wall date. */
-export function weekdayOf(w: Pick<Wall, 'y' | 'mo' | 'd'>): Weekday {
-	return WEEKDAYS[new Date(Date.UTC(w.y, w.mo - 1, w.d)).getUTCDay()]!;
-}
-
-/** Which "nth weekday" of its month a date is: 1..5, plus whether it's also the last one. */
-export function nthWeekdayOf(w: Pick<Wall, 'y' | 'mo' | 'd'>): { n: number; isLast: boolean } {
-	const n = Math.ceil(w.d / 7);
-	const daysInMonth = new Date(Date.UTC(w.y, w.mo, 0)).getUTCDate();
-	return { n, isLast: w.d + 7 > daysInMonth };
-}
-
-// ─────────────────────────── RRULE parts ───────────────────────────
-
-export interface ByDay {
-	/** Ordinal for MONTHLY/YEARLY ("2TU" → 2, "-1FR" → -1); undefined for plain days. */
-	n?: number;
-	day: Weekday;
-}
-
-export interface RuleParts {
-	freq: Freq;
-	interval: number;
-	byDay: ByDay[];
-	byMonthDay: number[];
-	count?: number;
-	/** Raw UNTIL value as written ("20270501T035959Z" or "20270501"). */
-	until?: string;
-	/** Anything else (BYSETPOS, BYMONTH, WKST…) — kept verbatim so imported rules survive. */
-	extra: Record<string, string>;
-}
-
-/** The RRULE line out of a recurrence array (first one), or null. */
+/** The RRULE line of a recurrence array, or null. */
 export function rruleLine(recurrence: readonly string[] | null | undefined): string | null {
 	return recurrence?.find((l) => /^RRULE:/iu.test(l.trim()))?.trim() ?? null;
 }
 
-/** Parse "RRULE:FREQ=WEEKLY;BYDAY=TU,TH;COUNT=10" (prefix optional). Null if not a usable rule. */
-export function parseRule(line: string | null | undefined): RuleParts | null {
-	if (!line) return null;
-	const body = line.trim().replace(/^RRULE:/iu, '');
-	const kv: Record<string, string> = {};
-	for (const part of body.split(';')) {
-		const [k, v] = part.split('=');
-		if (k && v !== undefined) kv[k.trim().toUpperCase()] = v.trim();
-	}
-	const freq = kv.FREQ as Freq | undefined;
-	if (!freq || !['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) return null;
-	const byDay: ByDay[] = [];
-	for (const tok of (kv.BYDAY ?? '').split(',').filter(Boolean)) {
-		const m = /^([+-]?\d{1,2})?(SU|MO|TU|WE|TH|FR|SA)$/u.exec(tok.toUpperCase());
-		if (!m) return null;
-		byDay.push({ n: m[1] ? Number(m[1]) : undefined, day: m[2] as Weekday });
-	}
-	const byMonthDay = (kv.BYMONTHDAY ?? '')
-		.split(',')
-		.filter(Boolean)
-		.map(Number)
-		.filter((n) => Number.isInteger(n));
-	const extra: Record<string, string> = {};
-	for (const [k, v] of Object.entries(kv)) {
-		if (!['FREQ', 'INTERVAL', 'BYDAY', 'BYMONTHDAY', 'COUNT', 'UNTIL'].includes(k)) extra[k] = v;
-	}
-	const interval = kv.INTERVAL ? Math.max(1, Number(kv.INTERVAL) || 1) : 1;
-	const count = kv.COUNT ? Number(kv.COUNT) || undefined : undefined;
-	return { freq, interval, byDay, byMonthDay, count, until: kv.UNTIL, extra };
-}
-
-/** Build "RRULE:…" from parts. Order follows Google's own output. */
-export function buildRule(p: RuleParts): string {
-	const out = [`FREQ=${p.freq}`];
-	if (p.until) out.push(`UNTIL=${p.until}`);
-	if (p.count) out.push(`COUNT=${p.count}`);
-	if (p.interval > 1) out.push(`INTERVAL=${p.interval}`);
-	if (p.byDay.length) out.push(`BYDAY=${p.byDay.map((b) => `${b.n ?? ''}${b.day}`).join(',')}`);
-	if (p.byMonthDay.length) out.push(`BYMONTHDAY=${p.byMonthDay.join(',')}`);
-	for (const [k, v] of Object.entries(p.extra)) out.push(`${k}=${v}`);
-	return `RRULE:${out.join(';')}`;
+/** rrule's options for an RRULE line (no DTSTART). */
+export function ruleOptions(line: string): Partial<RRuleOptions> {
+	return rr.RRule.parseString(line.trim().replace(/^RRULE:/iu, ''));
 }
 
 /**
- * UNTIL value for "ends on <date>" (inclusive, the event's local date). Google writes
- * timed events as the end of that local day in UTC, all-day events as a bare date.
+ * Options → an RRULE line for `recurrence[]`. `until` is a real instant; for an
+ * all-day series it's written as a bare date, as RFC 5545 requires for DATE starts.
  */
-export function untilForDate(
-	date: Pick<Wall, 'y' | 'mo' | 'd'>,
-	opts: { allDay: boolean; timeZone: string },
-): string {
-	if (opts.allDay) return dateStamp(date);
-	return utcStamp(wallToUtc({ ...date, h: 23, mi: 59, s: 59 }, opts.timeZone));
+export function ruleLine(options: Partial<RRuleOptions>, opts: { allDay: boolean }): string {
+	const { dtstart: _d, tzid: _t, ...rest } = options;
+	void _d;
+	void _t;
+	const line = `RRULE:${rr.RRule.optionsToString(rest).replace(/^RRULE:/u, '')}`;
+	return opts.allDay ? line.replace(/UNTIL=(\d{8})T\d{6}Z/u, 'UNTIL=$1') : line;
 }
 
-/** The local date an UNTIL value means, for display / the "ends on" picker. */
-export function untilToDate(until: string, timeZone: string): Pick<Wall, 'y' | 'mo' | 'd'> | null {
-	const t = parseStamp(until, timeZone);
-	if (!t) return null;
-	const bare = !until.includes('T');
-	const w = utcToWall(t, bare ? 'UTC' : timeZone);
-	return { y: w.y, mo: w.mo, d: w.d };
-}
-
-// ─────────────────────────── EXDATE ───────────────────────────
-
-/** Google-style EXDATE line for one cancelled occurrence. */
-export function exdateLine(
-	occurrenceStart: string | Date,
-	opts: { allDay: boolean; timeZone: string },
-): string {
-	if (opts.allDay) return `EXDATE;VALUE=DATE:${dateStamp(utcToWall(occurrenceStart, 'UTC'))}`;
-	return `EXDATE;TZID=${opts.timeZone}:${wallStamp(utcToWall(occurrenceStart, opts.timeZone))}`;
-}
-
-/** Every excluded instant (ms) in a recurrence array's EXDATE lines. */
-export function exdateTimes(recurrence: readonly string[], fallbackTimeZone: string): Set<number> {
-	const out = new Set<number>();
-	for (const raw of recurrence) {
-		const line = raw.trim();
-		if (!/^EXDATE/iu.test(line)) continue;
-		const colon = line.indexOf(':');
-		if (colon < 0) continue;
-		const params = line.slice(0, colon);
-		const tz = /TZID=([^;:]+)/iu.exec(params)?.[1] ?? fallbackTimeZone;
-		for (const stamp of line.slice(colon + 1).split(',')) {
-			const t = parseStamp(stamp, tz);
-			if (t) out.add(t.getTime());
-		}
+/** Why a recurrence can't be used, or null when it's fine. */
+export function recurrenceError(recurrence: readonly string[]): string | null {
+	const rules = recurrence.filter((l) => /^RRULE:/iu.test(l.trim()));
+	if (rules.length !== 1) return 'Expected exactly one RRULE line';
+	try {
+		const options = ruleOptions(rules[0]!);
+		if (options.freq === undefined || !FREQS.has(options.freq)) return 'Repeat rule is not valid';
+		rr.rrulestr(recurrence.join('\n'), { forceset: true });
+		return null;
+	} catch {
+		return 'Repeat rule is not valid';
 	}
+}
+
+/** The series as an rrule RRuleSet on floating dates. */
+function toRuleSet(s: SeriesTiming): rrulePkg.RRuleSet {
+	const zone = zoneOf(s);
+	const dtstart = toFloating(s.startTime, zone);
+	const parsed = rr.rrulestr(s.recurrence.join('\n'), { forceset: true, dtstart }) as rrulePkg.RRuleSet;
+	const set = new rr.RRuleSet();
+	for (const rule of parsed.rrules()) {
+		const o = { ...rule.origOptions, dtstart };
+		if (o.until) o.until = toFloating(o.until, zone);
+		set.rrule(new rr.RRule(o));
+	}
+	for (const d of parsed.rdates()) set.rdate(d);
+	for (const d of parsed.exdates()) set.exdate(d);
+	return set;
+}
+
+/** Start times (UTC ISO) of a series' dates between two instants, inclusive. */
+export function expandOccurrences(s: SeriesTiming, fromMs: number, toMs: number): string[] {
+	if (toMs < fromMs || recurrenceError(s.recurrence)) return [];
+	const zone = zoneOf(s);
+	const out: string[] = [];
+	toRuleSet(s).between(toFloating(fromMs, zone), toFloating(toMs, zone), true, (d) => {
+		out.push(fromFloating(d, zone).toISOString());
+		return out.length < MAX_OCCURRENCES;
+	});
 	return out;
 }
 
-// ─────────────────────────── Google's preset list ───────────────────────────
+/** Same rule (EXDATEs and part order ignored); null = does not repeat. */
+export function sameRule(a: string | null | undefined, b: string | null | undefined): boolean {
+	if (!a || !b) return !a && !b;
+	const fixed = new Date(Date.UTC(2000, 0, 1));
+	const canon = (line: string) => JSON.stringify(new rr.RRule({ ...ruleOptions(line), dtstart: fixed }).options);
+	try {
+		return canon(a) === canon(b);
+	} catch {
+		return false;
+	}
+}
+
+/** rrule's English summary, e.g. "Every week on Thursday until April 29, 2027". */
+export function describeRecurrence(s: SeriesTiming): string | null {
+	const line = rruleLine(s.recurrence);
+	if (!line || recurrenceError(s.recurrence)) return null;
+	const zone = zoneOf(s);
+	const o = { ...ruleOptions(line), dtstart: toFloating(s.startTime, zone) };
+	if (o.until) o.until = toFloating(o.until, zone);
+	const text = new rr.RRule(o).toText();
+	return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// ─────────────────────────── writing lines ───────────────────────────
+
+/** Google-style EXDATE line for one deleted date (local wall time, like Google writes it). */
+export function exdateLine(start: string | Date, s: { allDay: boolean; timeZone: string }): string {
+	if (s.allDay) return `EXDATE;VALUE=DATE:${DateTime.fromJSDate(instant(start), { zone: 'UTC' }).toFormat('yyyyLLdd')}`;
+	const local = DateTime.fromJSDate(instant(start), { zone: s.timeZone }).toFormat("yyyyLLdd'T'HHmmss");
+	return `EXDATE;TZID=${s.timeZone}:${local}`;
+}
+
+/** The deleted dates of a series, as real instants (ms). */
+function exdates(s: SeriesTiming): number[] {
+	return toRuleSet(s)
+		.exdates()
+		.map((d) => fromFloating(d, zoneOf(s)).getTime());
+}
+
+/** The instant "ends on <date>" means: the end of that local day (an all-day series: that date). */
+export function untilForDate(date: DateParts, s: { allDay: boolean; timeZone: string }): Date {
+	const zone = s.allDay ? 'UTC' : s.timeZone;
+	const end = s.allDay ? {} : { hour: 23, minute: 59, second: 59 };
+	return DateTime.fromObject({ year: date.y, month: date.mo, day: date.d, ...end }, { zone }).toJSDate();
+}
+
+/** The local date an UNTIL means, for the "ends on" picker. */
+export function untilDate(until: Date, s: { allDay: boolean; timeZone: string }): DateParts {
+	const w = DateTime.fromJSDate(until, { zone: zoneOf(s) });
+	return { y: w.year, mo: w.month, d: w.day };
+}
+
+// ─────────────────────────── edits ───────────────────────────
+
+/**
+ * "This date and following": split a series at one of its dates (Google's approach).
+ * `before` ends the day before `slot` (a COUNT becomes an UNTIL); `after` starts at
+ * `slot` with the remaining COUNT. EXDATEs go to whichever side they fall on.
+ */
+export function splitRecurrence(s: SeriesTiming, slot: string): { before: string[]; after: string[] } {
+	const line = rruleLine(s.recurrence)!;
+	const options = ruleOptions(line);
+	const at = instant(slot).getTime();
+	const cut = s.allDay ? untilForDate(previousDay(slot), s) : new Date(at - 1000);
+	const before = ruleLine({ ...options, count: undefined, until: cut }, s);
+	let after = line;
+	if (options.count) {
+		// COUNT includes deleted dates, so count with the rule alone.
+		const used = expandOccurrences({ ...s, recurrence: [line] }, instant(s.startTime).getTime(), at - 1).length;
+		after = ruleLine({ ...options, count: Math.max(1, options.count - used) }, s);
+	}
+	const ex = exdates(s);
+	return {
+		before: [before, ...ex.filter((t) => t < at).map((t) => exdateLine(new Date(t), s))],
+		after: [after, ...ex.filter((t) => t >= at).map((t) => exdateLine(new Date(t), s))],
+	};
+}
+
+function previousDay(slot: string): DateParts {
+	const d = DateTime.fromJSDate(instant(slot), { zone: 'UTC' }).minus({ days: 1 });
+	return { y: d.year, mo: d.month, d: d.day };
+}
+
+/**
+ * Move a series because one of its dates (`slot`) moved to `newStart`: the first date
+ * shifts by the same number of days, at the new local time of day, in the new zone.
+ * Deleted dates move with it (dropped when the rule changes). Returns the new DTSTART
+ * and recurrence.
+ */
+export function moveSeries(
+	s: SeriesTiming,
+	slot: string,
+	to: { start: string; timeZone: string; allDay: boolean; rule?: string | null },
+): { startTime: string; recurrence: string[] } {
+	const oldZone = zoneOf(s);
+	const newZone = to.allDay ? 'UTC' : to.timeZone;
+	const from = DateTime.fromJSDate(instant(slot), { zone: oldZone }).startOf('day');
+	const moved = DateTime.fromJSDate(instant(to.start), { zone: newZone });
+	const days = Math.round(moved.startOf('day').diff(from.setZone(newZone, { keepLocalTime: true }), 'days').days);
+	const shift = (t: string | number) => {
+		const day = DateTime.fromJSDate(instant(t), { zone: oldZone }).plus({ days });
+		return DateTime.fromObject(
+			{ year: day.year, month: day.month, day: day.day, hour: moved.hour, minute: moved.minute, second: moved.second },
+			{ zone: newZone },
+		).toJSDate();
+	};
+	const ruleChanged = Boolean(to.rule) && !sameRule(to.rule, rruleLine(s.recurrence));
+	const next = { allDay: to.allDay, timeZone: to.timeZone };
+	return {
+		startTime: shift(s.startTime).toISOString(),
+		recurrence: [
+			to.rule ?? rruleLine(s.recurrence)!,
+			...(ruleChanged ? [] : exdates(s).map((t) => exdateLine(shift(t), next))),
+		],
+	};
+}
+
+// ─────────────────────────── the repeat dropdown (WATTS UI) ───────────────────────────
 
 export type RepeatPreset = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'weekdays' | 'custom';
 
-const WEEKDAY_SET: Weekday[] = ['MO', 'TU', 'WE', 'TH', 'FR'];
+const RR_DAYS = [rr.RRule.MO, rr.RRule.TU, rr.RRule.WE, rr.RRule.TH, rr.RRule.FR, rr.RRule.SA, rr.RRule.SU];
+const ORDINAL = ['', 'first', 'second', 'third', 'fourth', 'fifth'];
 
-/** The dropdown Google shows under the date: labels depend on the start date. */
-export function repeatPresets(start: Pick<Wall, 'y' | 'mo' | 'd'>): { value: RepeatPreset; label: string }[] {
-	const day = weekdayOf(start);
-	const { n, isLast } = nthWeekdayOf(start);
-	const nth = n === 5 || isLast ? 'last' : ORDINALS[n];
+function onDate(start: DateParts) {
+	const d = DateTime.fromObject({ year: start.y, month: start.mo, day: start.d }, { zone: 'UTC' });
+	const n = Math.ceil(d.day / 7);
+	return { d, weekday: RR_DAYS[d.weekday - 1]!, n, isLast: d.day + 7 > (d.daysInMonth ?? 31) };
+}
+
+/** Google's dropdown under the date: labels follow the start date. */
+export function repeatPresets(start: DateParts): { value: RepeatPreset; label: string }[] {
+	const { d, n, isLast } = onDate(start);
+	const day = d.toFormat('cccc');
+	const nth = n === 5 || isLast ? 'last' : ORDINAL[n];
 	return [
 		{ value: 'none', label: 'Does not repeat' },
 		{ value: 'daily', label: 'Daily' },
-		{ value: 'weekly', label: `Weekly on ${WEEKDAY_NAMES[day]}` },
-		{ value: 'monthly', label: `Monthly on the ${nth} ${WEEKDAY_NAMES[day]}` },
-		{ value: 'yearly', label: `Annually on ${MONTH_NAMES[start.mo - 1]} ${start.d}` },
+		{ value: 'weekly', label: `Weekly on ${day}` },
+		{ value: 'monthly', label: `Monthly on the ${nth} ${day}` },
+		{ value: 'yearly', label: `Annually on ${d.toFormat('LLLL d')}` },
 		{ value: 'weekdays', label: 'Every weekday (Monday to Friday)' },
 		{ value: 'custom', label: 'Custom…' },
 	];
 }
 
-/** RRULE for a preset (null for none/custom). */
-export function presetRule(preset: RepeatPreset, start: Pick<Wall, 'y' | 'mo' | 'd'>): string | null {
-	const day = weekdayOf(start);
-	const { n, isLast } = nthWeekdayOf(start);
-	const base: RuleParts = { freq: 'DAILY', interval: 1, byDay: [], byMonthDay: [], extra: {} };
-	switch (preset) {
-		case 'daily':
-			return buildRule(base);
-		case 'weekly':
-			return buildRule({ ...base, freq: 'WEEKLY', byDay: [{ day }] });
-		case 'monthly':
-			return buildRule({ ...base, freq: 'MONTHLY', byDay: [{ n: n === 5 || isLast ? -1 : n, day }] });
-		case 'yearly':
-			return buildRule({ ...base, freq: 'YEARLY' });
-		case 'weekdays':
-			return buildRule({ ...base, freq: 'WEEKLY', byDay: WEEKDAY_SET.map((d) => ({ day: d })) });
-		default:
-			return null;
-	}
+/** The RRULE line for a preset (null for none / custom). */
+export function presetRule(preset: RepeatPreset, start: DateParts): string | null {
+	const { weekday, n, isLast } = onDate(start);
+	const options: Record<string, Partial<RRuleOptions>> = {
+		daily: { freq: rr.RRule.DAILY },
+		weekly: { freq: rr.RRule.WEEKLY, byweekday: [weekday] },
+		monthly: { freq: rr.RRule.MONTHLY, byweekday: [weekday.nth(n === 5 || isLast ? -1 : n)] },
+		yearly: { freq: rr.RRule.YEARLY },
+		weekdays: { freq: rr.RRule.WEEKLY, byweekday: RR_DAYS.slice(0, 5) },
+	};
+	return options[preset] ? ruleLine(options[preset]!, { allDay: false }) : null;
 }
 
 /** Which preset a stored rule is, so the dropdown shows it (else 'custom'). */
-export function matchPreset(line: string | null, start: Pick<Wall, 'y' | 'mo' | 'd'>): RepeatPreset {
+export function matchPreset(line: string | null, start: DateParts): RepeatPreset {
 	if (!line) return 'none';
-	const norm = (l: string | null) => (l ? buildRule(parseRule(l)!) : null);
-	const parsed = parseRule(line);
-	if (!parsed) return 'custom';
-	const current = buildRule(parsed);
 	for (const p of ['daily', 'weekly', 'monthly', 'yearly', 'weekdays'] as const) {
-		if (norm(presetRule(p, start)) === current) return p;
+		if (sameRule(presetRule(p, start), line)) return p;
 	}
 	return 'custom';
 }
 
-// ─────────────────────────── description ───────────────────────────
-
-function list(items: string[]): string {
-	if (items.length <= 1) return items.join('');
-	return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
-}
-
-/**
- * Google's summary line: "Weekly on Tuesday", "Every 2 weeks on Monday and Wednesday",
- * "Monthly on the second Tuesday", "Annually on December 26", "Every weekday",
- * "…, until May 1, 2027", "…, 10 times". `start` is the series' first local date.
- */
-export function describeRule(
-	line: string | null | undefined,
-	start: Pick<Wall, 'y' | 'mo' | 'd'>,
-	timeZone = 'America/New_York',
-): string | null {
-	const p = parseRule(line);
-	if (!p) return null;
-	const every = (unit: string) => (p.interval > 1 ? `Every ${p.interval} ${unit}s` : null);
-	let text: string;
-	const days = p.byDay.filter((b) => b.n === undefined).map((b) => b.day);
-	const isWeekdays = days.length === 5 && WEEKDAY_SET.every((d) => days.includes(d));
-
-	switch (p.freq) {
-		case 'DAILY':
-			text = every('day') ?? 'Daily';
-			break;
-		case 'WEEKLY': {
-			if (isWeekdays && p.interval === 1) {
-				text = 'Every weekday';
-				break;
-			}
-			const names = (days.length ? WEEKDAYS.filter((d) => days.includes(d)) : [weekdayOf(start)]).map(
-				(d) => WEEKDAY_NAMES[d],
-			);
-			text = `${every('week') ?? 'Weekly'} on ${list(names)}`;
-			break;
-		}
-		case 'MONTHLY': {
-			const head = every('month') ?? 'Monthly';
-			const nth = p.byDay.find((b) => b.n !== undefined);
-			if (nth) text = `${head} on the ${ORDINALS[nth.n!] ?? `${nth.n}th`} ${WEEKDAY_NAMES[nth.day]}`;
-			else text = `${head} on day ${p.byMonthDay[0] ?? start.d}`;
-			break;
-		}
-		case 'YEARLY':
-			text = `${every('year') ?? 'Annually'} on ${MONTH_NAMES[start.mo - 1]} ${start.d}`;
-			break;
-	}
-	if (p.count) text += `, ${p.count} ${p.count === 1 ? 'time' : 'times'}`;
-	else if (p.until) {
-		const d = untilToDate(p.until, timeZone);
-		if (d) text += `, until ${MONTH_NAMES[d.mo - 1]!.slice(0, 3)} ${d.d}, ${d.y}`;
-	}
-	return text;
+/** Weekday of a date as rrule's Weekday, and which "nth" of its month it is. */
+export function weekdayInfo(start: DateParts) {
+	const { weekday, n, isLast } = onDate(start);
+	return { weekday, n, isLast };
 }

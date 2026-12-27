@@ -31,7 +31,6 @@
     "@watts/calendar": "workspace:*",
     "@watts/db": "workspace:*",
     "@watts/permissions": "workspace:*",
-    "rrule": "^2.8.1",
     "drizzle-orm": "0.45.2"
   },
   "devDependencies": {

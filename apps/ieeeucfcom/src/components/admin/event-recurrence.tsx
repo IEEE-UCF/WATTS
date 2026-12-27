@@ -16,30 +16,25 @@ import {
 } from '@watts/ui/dialog';
 import {
 	MAX_OCCURRENCES,
-	WEEKDAYS,
-	buildRule,
-	describeRule,
+	RRule,
+	describeRecurrence,
 	matchPreset,
-	nthWeekdayOf,
-	parseRule,
 	presetRule,
 	repeatPresets,
+	ruleLine,
+	ruleOptions,
+	sameRule,
+	untilDate,
 	untilForDate,
-	untilToDate,
-	weekdayOf,
-	type Freq,
+	weekdayInfo,
+	type DateParts,
 	type RepeatPreset,
-	type RuleParts,
-	type Weekday,
+	type RRuleOptions,
 } from '@watts/calendar/recurrence';
 
-/** A calendar date from a datetime-local / date input value ("2026-10-27T18:00"). */
-export interface DateParts {
-	y: number;
-	mo: number;
-	d: number;
-}
+export { sameRule, type DateParts };
 
+/** A calendar date from a datetime-local / date input value ("2026-10-27T18:00"). */
 export function datePartsOf(input: string): DateParts | null {
 	const m = /^(\d{4})-(\d{2})-(\d{2})/u.exec(input);
 	return m ? { y: Number(m[1]), mo: Number(m[2]), d: Number(m[3]) } : null;
@@ -71,38 +66,17 @@ export function ruleFor(value: RepeatValue, start: DateParts | null): string | n
 	return start ? presetRule(value.preset, start) : null;
 }
 
-/** Same rule regardless of part order (null = does not repeat). */
-export function sameRule(a: string | null, b: string | null): boolean {
-	const norm = (r: string | null) => {
-		const p = parseRule(r);
-		return p ? buildRule(p) : null;
-	};
-	return norm(a) === norm(b);
-}
-
-const DAY_LETTERS: Record<Weekday, string> = {
-	SU: 'S',
-	MO: 'M',
-	TU: 'T',
-	WE: 'W',
-	TH: 'T',
-	FR: 'F',
-	SA: 'S',
-};
-const DAY_NAMES: Record<Weekday, string> = {
-	SU: 'Sunday',
-	MO: 'Monday',
-	TU: 'Tuesday',
-	WE: 'Wednesday',
-	TH: 'Thursday',
-	FR: 'Friday',
-	SA: 'Saturday',
-};
-const UNIT: Record<Freq, string> = {
-	DAILY: 'day',
-	WEEKLY: 'week',
-	MONTHLY: 'month',
-	YEARLY: 'year',
+/** rrule weekday index (0 = Monday … 6 = Sunday), shown Sunday-first like Google. */
+const DAY_ORDER = [6, 0, 1, 2, 3, 4, 5];
+const DAY_LETTERS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const RR_DAYS = [RRule.MO, RRule.TU, RRule.WE, RRule.TH, RRule.FR, RRule.SA, RRule.SU];
+const FREQS = [RRule.DAILY, RRule.WEEKLY, RRule.MONTHLY, RRule.YEARLY];
+const UNIT: Record<number, string> = {
+	[RRule.DAILY]: 'day',
+	[RRule.WEEKLY]: 'week',
+	[RRule.MONTHLY]: 'month',
+	[RRule.YEARLY]: 'year',
 };
 const ORDINAL = ['', 'first', 'second', 'third', 'fourth', 'fifth'];
 
@@ -129,7 +103,13 @@ export function RepeatSelect({
 		: [{ value: 'none' as const, label: 'Does not repeat' }];
 	const customLabel =
 		value.preset === 'custom' && value.customRule && start
-			? describeRule(value.customRule, start, timeZone)
+			? describeRecurrence({
+					recurrence: [value.customRule],
+					// Any instant on the start date, in the event's own zone.
+					startTime: untilForDate(start, { allDay, timeZone }).toISOString(),
+					timeZone,
+					allDay,
+				})
 			: null;
 
 	return (
@@ -235,26 +215,30 @@ function CustomRecurrenceForm({
 	onCancel: () => void;
 	onDone: (rule: string) => void;
 }) {
-	const startDay = weekdayOf(start);
-	const { n: nth, isLast } = nthWeekdayOf(start);
-	const initial = parseRule(initialRule);
+	const { weekday, n: nth, isLast } = weekdayInfo(start);
+	const startDay = weekday.weekday;
+	// rrule's normalised options for the current rule (missing parts filled from the start date).
+	const initial = initialRule
+		? new RRule({
+				...ruleOptions(initialRule),
+				dtstart: new Date(Date.UTC(start.y, start.mo - 1, start.d)),
+			}).options
+		: null;
 
-	const [freq, setFreq] = useState<Freq>(initial?.freq ?? 'WEEKLY');
+	const [freq, setFreq] = useState<number>(initial?.freq ?? RRule.WEEKLY);
 	const [interval, setEvery] = useState(initial?.interval ?? 1);
-	const [days, setDays] = useState<Weekday[]>(() => {
-		const plain = initial?.byDay.filter((b) => b.n === undefined).map((b) => b.day) ?? [];
-		return plain.length ? plain : [startDay];
-	});
-	const initialNth = initial?.byDay.find((b) => b.n !== undefined);
+	const [days, setDays] = useState<number[]>(() =>
+		initial?.byweekday?.length ? [...initial.byweekday] : [startDay],
+	);
+	const initialNth = initial?.bynweekday?.[0];
 	const [monthly, setMonthly] = useState<'day' | 'nth' | 'last'>(
-		initialNth ? (initialNth.n === -1 ? 'last' : 'nth') : 'day',
+		initialNth ? (initialNth[1] === -1 ? 'last' : 'nth') : 'day',
 	);
 	const [ends, setEnds] = useState<Ends>(
 		initial?.count ? 'after' : initial?.until ? 'on' : 'never',
 	);
 	const [until, setUntil] = useState(() => {
-		const d = initial?.until ? untilToDate(initial.until, timeZone) : null;
-		if (d) return toDateInput(d);
+		if (initial?.until) return toDateInput(untilDate(initial.until, { allDay, timeZone }));
 		// Google suggests three months out.
 		const t = new Date(Date.UTC(start.y, start.mo - 1 + 3, start.d));
 		return t.toISOString().slice(0, 10);
@@ -262,27 +246,21 @@ function CustomRecurrenceForm({
 	const [count, setCount] = useState(initial?.count ?? 13);
 
 	function build(): string {
-		const parts: RuleParts = {
-			freq,
-			interval: Math.max(1, interval),
-			byDay: [],
-			byMonthDay: [],
-			extra: {},
-		};
-		if (freq === 'WEEKLY') {
-			parts.byDay = WEEKDAYS.filter((d) => days.includes(d)).map((day) => ({ day }));
+		const options: Partial<RRuleOptions> = { freq, interval: Math.max(1, interval) };
+		if (freq === RRule.WEEKLY) {
+			options.byweekday = [...days].sort((a, b) => a - b).map((d) => RR_DAYS[d]!);
 		}
-		if (freq === 'MONTHLY') {
-			if (monthly === 'nth') parts.byDay = [{ n: Math.min(nth, 4), day: startDay }];
-			else if (monthly === 'last') parts.byDay = [{ n: -1, day: startDay }];
-			else parts.byMonthDay = [start.d];
+		if (freq === RRule.MONTHLY) {
+			if (monthly === 'nth') options.byweekday = [weekday.nth(Math.min(nth, 4))];
+			else if (monthly === 'last') options.byweekday = [weekday.nth(-1)];
+			else options.bymonthday = [start.d];
 		}
-		if (ends === 'after') parts.count = Math.min(MAX_OCCURRENCES, Math.max(1, count));
+		if (ends === 'after') options.count = Math.min(MAX_OCCURRENCES, Math.max(1, count));
 		if (ends === 'on') {
 			const d = datePartsOf(until);
-			if (d) parts.until = untilForDate(d, { allDay, timeZone });
+			if (d) options.until = untilForDate(d, { allDay, timeZone });
 		}
-		return buildRule(parts);
+		return ruleLine(options, { allDay });
 	}
 
 	const field = 'rounded-md border border-input bg-card px-2 py-1.5 text-sm text-foreground';
@@ -311,10 +289,10 @@ function CustomRecurrenceForm({
 					<select
 						aria-label="Frequency"
 						value={freq}
-						onChange={(e) => setFreq(e.target.value as Freq)}
+						onChange={(e) => setFreq(Number(e.target.value))}
 						className={field}
 					>
-						{(Object.keys(UNIT) as Freq[]).map((f) => (
+						{FREQS.map((f) => (
 							<option key={f} value={f}>
 								{UNIT[f]}
 								{interval > 1 ? 's' : ''}
@@ -323,11 +301,11 @@ function CustomRecurrenceForm({
 					</select>
 				</div>
 
-				{freq === 'WEEKLY' && (
+				{freq === RRule.WEEKLY && (
 					<div>
 						<p className="mb-2 text-muted-foreground">Repeat on</p>
 						<div className="flex gap-1.5">
-							{WEEKDAYS.map((d) => {
+							{DAY_ORDER.map((d) => {
 								const on = days.includes(d);
 								return (
 									<button
@@ -359,7 +337,7 @@ function CustomRecurrenceForm({
 					</div>
 				)}
 
-				{freq === 'MONTHLY' && (
+				{freq === RRule.MONTHLY && (
 					<select
 						aria-label="Monthly on"
 						value={monthly}
