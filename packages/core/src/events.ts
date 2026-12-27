@@ -456,11 +456,12 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 	if (!event) return null;
 
 	let label:
-		| { slug: string; colorId: string | null; googleLabelId: string | null }
+		| { name: string; slug: string; colorId: string | null; googleLabelId: string | null }
 		| null = null;
 	if (event.labelId) {
 		const [row] = await db
 			.select({
+				name: EventLabels.name,
 				slug: EventLabels.slug,
 				colorId: EventLabels.colorId,
 				googleLabelId: EventLabels.googleLabelId,
@@ -472,10 +473,11 @@ export async function syncEventToGoogle(db: WattsDb, id: string) {
 	}
 
 	try {
-		const { createCalendarClient } = await import('@watts/calendar');
+		const { createCalendarClient, withCategoryPrefix } = await import('@watts/calendar');
 		const client = createCalendarClient();
 		const payload = {
-			summary: event.title,
+			// "[Social] Board Game Night" on Google; our stored title stays as typed.
+			summary: withCategoryPrefix(event.title, label?.name),
 			description: event.description,
 			location: event.location,
 			start: event.startTime,

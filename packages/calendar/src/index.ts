@@ -10,6 +10,7 @@ export {
 	isGoogleColorId,
 	toGoogleColorId,
 	SEED_EVENT_LABELS,
+	withCategoryPrefix,
 	type GoogleColorId,
 } from './labels';
 export {
