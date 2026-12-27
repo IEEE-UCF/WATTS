@@ -187,6 +187,15 @@ export function untilDate(until: Date, s: { allDay: boolean; timeZone: string })
 	return { y: w.year, mo: w.month, d: w.day };
 }
 
+/**
+ * Google's id for one instance of a recurring event: "<masterId>_<original start>",
+ * the start in UTC (20270204T230000Z), or the date for an all-day series (20270204).
+ */
+export function googleInstanceId(masterId: string, originalStart: string | Date, allDay: boolean): string {
+	const t = DateTime.fromJSDate(instant(originalStart), { zone: 'UTC' });
+	return `${masterId}_${t.toFormat(allDay ? 'yyyyLLdd' : "yyyyLLdd'T'HHmmss'Z'")}`;
+}
+
 // ─────────────────────────── edits ───────────────────────────
 
 /**

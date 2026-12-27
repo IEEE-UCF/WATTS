@@ -6,6 +6,7 @@ import {
 	describeRecurrence,
 	exdateLine,
 	expandOccurrences,
+	googleInstanceId,
 	matchPreset,
 	moveSeries,
 	presetRule,
@@ -156,6 +157,13 @@ describe('series splitting and moving', () => {
 		const out = expandOccurrences({ ...withEx, ...moved }, 0, FAR);
 		assert.equal(out.length, 9);
 		assert.ok(local(out).every((d) => d.endsWith('7:00 PM')));
+	});
+});
+
+describe('Google instance ids', () => {
+	it('names an instance by its original start: UTC time, or the date when all-day', () => {
+		assert.equal(googleInstanceId('abc123', '2027-02-04 23:00:00+00', false), 'abc123_20270204T230000Z');
+		assert.equal(googleInstanceId('abc123', '2027-11-11T00:00:00Z', true), 'abc123_20271111');
 	});
 });
 

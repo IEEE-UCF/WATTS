@@ -8,8 +8,9 @@
 //
 // What staff can do:
 //   • create an event with a repeat rule → the dates are created a year ahead
-//   • edit any date → "This date only" (it becomes its own event) or "This date and
-//     following" (the series splits there; a new time or rule re-lays the later dates)
+//   • edit any date → "This date only" (it stays in the series; on Google its instance
+//     gets an exception) or "This date and following" (the series splits there; a new
+//     time or rule re-lays the later dates)
 //   • set "Does not repeat" → that date becomes a one-off, the later dates go
 //   • delete / restore / permanently delete a single date
 // Dates are topped up to a year ahead when the admin events list loads.
@@ -130,13 +131,13 @@ async function loadSeries(db: WattsDb, id: string): Promise<SeriesRow> {
 	return s;
 }
 
-/** Latest active date — what new dates copy, and what the Google event shows. */
+/** Latest regular (non-exception) date — what new dates copy, and what the Google event shows. */
 async function latestRow(db: WattsDb, seriesId: string): Promise<EventRow | null> {
 	const [row] = await db
 		.select()
 		.from(Events)
 		.where(and(eq(Events.seriesId, seriesId), eq(Events.active, true)))
-		.orderBy(desc(Events.originalStartTime))
+		.orderBy(asc(Events.seriesOverride), desc(Events.originalStartTime))
 		.limit(1);
 	return row ?? null;
 }
@@ -163,6 +164,7 @@ async function insertOccurrences(db: WattsDb, series: SeriesRow, template: Event
 const detached = () => ({
 	seriesId: null,
 	originalStartTime: null,
+	seriesOverride: false,
 	googleCalendarEventId: null,
 	updatedAt: iso(Date.now()),
 });
@@ -217,6 +219,9 @@ async function relayOccurrences(db: WattsDb, series: SeriesRow, template: EventR
 				originalStartTime: st,
 				timeZone: series.timeZone,
 				allDay: series.allDay,
+				// New timing drops per-date exceptions, as on Google.
+				seriesOverride: false,
+				googleCalendarEventId: null,
 				updatedAt: iso(Date.now()),
 			})
 			.where(eq(Events.id, rows[i]!.id));
@@ -312,19 +317,64 @@ export async function syncSeriesToGoogle(db: WattsDb, seriesId: string) {
 		if (masterId !== series.googleCalendarEventId) {
 			await db.update(EventSeries).set({ googleCalendarEventId: masterId, updatedAt: stamp }).where(eq(EventSeries.id, seriesId));
 		}
+		const status = result.status === 'skipped' ? 'skipped' : 'synced';
 		await db
 			.update(Events)
-			.set({ syncStatus: result.status === 'skipped' ? 'skipped' : 'synced', lastSyncedAt: stamp })
-			.where(eq(Events.seriesId, seriesId));
+			.set({ syncStatus: status, lastSyncedAt: stamp })
+			.where(and(eq(Events.seriesId, seriesId), eq(Events.seriesOverride, false)));
+		// Dates edited on their own: (re)apply their exceptions on the recurring event.
+		const exceptions = await db
+			.select()
+			.from(Events)
+			.where(and(eq(Events.seriesId, seriesId), eq(Events.seriesOverride, true), eq(Events.active, true)));
+		for (const row of exceptions) {
+			if (status === 'synced' && masterId) await pushException(db, client, masterId, row);
+			else await db.update(Events).set({ syncStatus: status, lastSyncedAt: stamp }).where(eq(Events.id, row.id));
+		}
 	} catch (err) {
 		console.error('[syncSeriesToGoogle] failed for series', seriesId, err);
 		await db.update(Events).set({ syncStatus: 'error' }).where(eq(Events.seriesId, seriesId));
 	}
 }
 
-/** syncEventToGoogle for a date of a series: re-push the series. */
+/**
+ * Apply one date's own details to its instance of the recurring event — Google stores
+ * that as an exception (and 'confirmed' brings back an instance that was cancelled).
+ */
+async function pushException(
+	db: WattsDb,
+	client: Awaited<ReturnType<typeof calendarClient>>,
+	masterId: string,
+	row: EventRow,
+) {
+	const stamp = iso(Date.now());
+	try {
+		const slot = row.originalStartTime ?? row.startTime;
+		const instance = await client.findInstance(masterId, slot, row.allDay);
+		if (!instance?.id) throw new Error('instance not found on Google');
+		const result = await client.patchInstance(instance.id, {
+			...(await googlePayloadFor(db, row)),
+			status: 'confirmed',
+		});
+		if (!result) throw new Error('instance vanished on Google');
+		await db
+			.update(Events)
+			.set({ googleCalendarEventId: instance.id, syncStatus: 'synced', lastSyncedAt: stamp })
+			.where(eq(Events.id, row.id));
+	} catch (err) {
+		console.error('[pushException] failed for event', row.id, err);
+		await db.update(Events).set({ syncStatus: 'error' }).where(eq(Events.id, row.id));
+	}
+}
+
+/** syncEventToGoogle for a date of a series: its exception, or the whole recurring event. */
 export async function syncOccurrenceToGoogle(db: WattsDb, row: EventRow) {
-	await syncSeriesToGoogle(db, row.seriesId!);
+	const series = await loadSeries(db, row.seriesId!);
+	if (row.seriesOverride && series.googleCalendarEventId && series.active) {
+		await pushException(db, await calendarClient(), series.googleCalendarEventId, row);
+	} else {
+		await syncSeriesToGoogle(db, series.id);
+	}
 	const [updated] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
 	return updated ?? row;
 }
@@ -370,8 +420,8 @@ async function truncateBefore(db: WattsDb, series: SeriesRow, slot: string) {
  * Edit a date of a repeating event.
  *
  * - `this`: only this date changes. If the change is something Google shows (title,
- *   place, time, category…), the date leaves the series: its slot is skipped on the
- *   series (an EXDATE) and it becomes its own one-off event. Other changes (hidden,
+ *   place, time, category…), the date stays in the series and is pushed to Google as
+ *   an exception on its instance of the recurring event. Other changes (hidden,
  *   room reservation…) just apply to this row.
  * - `following`: this date and every date after it change; earlier dates keep their
  *   details. Like Google, the series splits here (the old one ends the day before) —
@@ -396,14 +446,12 @@ export async function updateSeriesOccurrence(
 		if (ruleChanged) {
 			throw new DomainError('BAD_REQUEST', 'To change how an event repeats, choose "This date and following"');
 		}
+		await applyEventPatch(db, row.id, withoutRecurrence(data));
 		if (changed.some((k) => GOOGLE_FIELDS.has(k))) {
-			await addExdate(db, series, slot);
-			await db.update(Events).set(detached()).where(eq(Events.id, row.id));
-			await applyEventPatch(db, row.id, withoutRecurrence(data));
-			await syncSeriesToGoogle(db, series.id);
+			// Stays in the series; on Google its instance gets an exception.
+			await db.update(Events).set({ seriesOverride: true }).where(eq(Events.id, row.id));
 			return { event: await syncEventToGoogle(db, row.id) };
 		}
-		await applyEventPatch(db, row.id, withoutRecurrence(data));
 		const [after] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
 		return { event: after ?? row };
 	}
@@ -433,7 +481,7 @@ export async function updateSeriesOccurrence(
 			.where(eq(EventSeries.id, series.id));
 		await db
 			.update(Events)
-			.set({ seriesId: target.id, updatedAt: iso(Date.now()) })
+			.set({ seriesId: target.id, googleCalendarEventId: null, updatedAt: iso(Date.now()) })
 			.where(and(eq(Events.seriesId, series.id), gte(Events.originalStartTime, slot)));
 	}
 
@@ -535,6 +583,8 @@ async function addExdate(db: WattsDb, series: SeriesRow, slot: string) {
 export async function deleteSeriesOccurrence(db: WattsDb, row: EventRow) {
 	const series = await loadSeries(db, row.seriesId!);
 	await addExdate(db, series, row.originalStartTime ?? row.startTime);
+	// An exception is its own instance on Google — cancel it too.
+	if (row.seriesOverride) await deleteGoogleEvent(row.googleCalendarEventId);
 	const stamp = iso(Date.now());
 	await db
 		.update(Events)
@@ -564,13 +614,18 @@ export async function restoreSeriesOccurrence(db: WattsDb, row: EventRow) {
 		.update(Events)
 		.set({ active: true, updatedAt: iso(Date.now()), ...(backInSeries ? {} : detached()) })
 		.where(eq(Events.id, row.id));
-	return { event: await syncEventToGoogle(db, row.id) };
+	if (!backInSeries) return { event: await syncEventToGoogle(db, row.id) };
+	// Back in: re-push the recurring event (drops the EXDATE) and its exceptions.
+	await syncSeriesToGoogle(db, series.id);
+	const [after] = await db.select().from(Events).where(eq(Events.id, row.id)).limit(1);
+	return { event: after ?? row };
 }
 
 /** Permanently remove one date: it's skipped on the series. */
 export async function hardDeleteSeriesOccurrence(db: WattsDb, row: EventRow) {
 	const series = await loadSeries(db, row.seriesId!);
 	await addExdate(db, series, row.originalStartTime ?? row.startTime);
+	if (row.seriesOverride) await deleteGoogleEvent(row.googleCalendarEventId);
 	await db.delete(Events).where(eq(Events.id, row.id));
 	if (series.active) await syncSeriesToGoogle(db, series.id);
 }
