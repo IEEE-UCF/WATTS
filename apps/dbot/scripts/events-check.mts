@@ -53,6 +53,10 @@ check('all-day today (Nov 5), though UTC says Nov 6 → kept', stillOn(allDay('2
 check('all-day yesterday (Nov 4) → gone', !stillOn(allDay('2026-11-04', '2026-11-05'), now));
 check('all-day Nov 3–5, last day today → kept', stillOn(allDay('2026-11-03', '2026-11-06'), now));
 check('all-day today, no end → kept', stillOn(allDay('2026-11-05', null), now));
+// The database hands timestamps back in Postgres's format, not ISO.
+check('Postgres timestamp format, in progress → kept', stillOn(event({ startTime: '2026-11-06 01:00:00+00', endTime: '2026-11-06 03:00:00+00' }), now));
+check('Postgres timestamp format, ended → gone', !stillOn(event({ startTime: '2026-11-05 23:00:00+00', endTime: '2026-11-06 01:00:00+00' }), now));
+check('Postgres all-day today → kept', stillOn(event({ allDay: true, startTime: '2026-11-05 00:00:00+00', endTime: '2026-11-06 00:00:00+00' }), now));
 
 // ---------------------------------------------------------------------------
 console.log('\nembed\n');
